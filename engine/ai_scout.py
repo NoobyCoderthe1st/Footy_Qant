@@ -19,49 +19,100 @@ class ScoutOutput(BaseModel):
     summary: str = "No major qualitative red flags found."
 
 
+def _form_points(last_5: list[str]) -> int:
+    pts = {"W": 3, "D": 1, "L": 0}
+    return sum(pts.get(ch, 0) for ch in last_5)
+
+
 def propose_selection(fixture: Fixture) -> Optional[Selection]:
-    """Deterministically proposes an initial market/outcome from table rank and H2H."""
+    """Proposes the highest-edge market using rank gap, L5 form points, and real O1.5 tempo."""
     if fixture.is_relegation_six_pointer:
         return None
 
-    rank_gap = fixture.away.rank - fixture.home.rank  # Positive = Home ranked higher
+    h, a = fixture.home, fixture.away
+    rank_gap = a.rank - h.rank  # Positive = Home ranked higher
+    h_pts, a_pts = _form_points(h.last_5), _form_points(a.last_5)
+    h_losses, a_losses = h.last_5.count("L"), a.last_5.count("L")
 
-    if rank_gap >= 10 and fixture.league_tier == 1 and fixture.h2h_draw_rate < 0.35:
+    # 1. Straight 2UP Banker (dominant Tier 1 mismatch + clean form + low H2H draw rate)
+    if (
+        fixture.league_tier == 1
+        and fixture.h2h_draw_rate < 0.35
+        and ((rank_gap >= 10) or (rank_gap >= 8 and h_pts - a_pts >= 6))
+        and h_losses <= 1
+    ):
         return Selection(
             fixture=fixture,
             market="1X2 - 2UP",
             outcome="Home",
-            rationale=f"Rank {fixture.home.rank} vs {fixture.away.rank} home mismatch.",
+            rationale=f"Home mismatch: rank {h.rank} vs {a.rank}, L5 pts {h_pts} vs {a_pts}.",
         )
-    if rank_gap <= -10 and fixture.league_tier == 1 and fixture.h2h_draw_rate < 0.35:
+
+    if (
+        fixture.league_tier == 1
+        and fixture.h2h_draw_rate < 0.35
+        and ((rank_gap <= -10) or (rank_gap <= -8 and a_pts - h_pts >= 6))
+        and a_losses <= 1
+    ):
         return Selection(
             fixture=fixture,
             market="1X2 - 2UP",
             outcome="Away",
-            rationale=f"Rank {fixture.away.rank} vs {fixture.home.rank} away mismatch.",
+            rationale=f"Away mismatch: rank {a.rank} vs {h.rank}, L5 pts {a_pts} vs {h_pts}.",
         )
-    if rank_gap >= 5:
+
+    # 2. Double Chance (rank edge OR decisive form edge with low loss rate)
+    home_dc_edge = (
+        (rank_gap >= 4 and h_pts >= a_pts and h_losses <= 1)
+        or (rank_gap >= 2 and (h_pts - a_pts) >= 5 and h_losses <= 1)
+        or (h_pts >= 10 and a_losses >= 3)
+    )
+    if home_dc_edge:
         return Selection(
             fixture=fixture,
             market="Double Chance",
             outcome="Home or Draw",
-            rationale=f"Home rank edge ({fixture.home.rank} vs {fixture.away.rank}).",
+            rationale=f"Home DC edge: ranks {h.rank} vs {a.rank}, L5 pts {h_pts} vs {a_pts}.",
         )
-    if rank_gap <= -5:
+
+    away_dc_edge = (
+        (rank_gap <= -5 and a_pts >= h_pts and a_losses <= 1)
+        or (rank_gap <= -3 and (a_pts - h_pts) >= 6 and a_losses <= 1)
+    )
+    if away_dc_edge:
         return Selection(
             fixture=fixture,
             market="Double Chance",
             outcome="Draw or Away",
-            rationale=f"Away rank edge ({fixture.away.rank} vs {fixture.home.rank}).",
+            rationale=f"Away DC edge: ranks {a.rank} vs {h.rank}, L5 pts {a_pts} vs {h_pts}.",
         )
 
-    return Selection(
-        fixture=fixture,
-        market="Over/Under",
-        specifier="total=1.5",
-        outcome="Over 1.5",
-        rationale="Balanced table ranks; targeting 2+ goals.",
-    )
+    # 3. Over 1.5 Goals (only if real finished-match goal tempo qualifies)
+    if h.over_15_rate_last_5 is not None and a.over_15_rate_last_5 is not None:
+        avg_o15 = (h.over_15_rate_last_5 + a.over_15_rate_last_5) / 2
+        avg_gpg = (
+            (h.avg_total_goals_last_5 or 0.0) + (a.avg_total_goals_last_5 or 0.0)
+        ) / 2
+        if avg_o15 >= 0.70 and avg_gpg >= 2.2:
+            return Selection(
+                fixture=fixture,
+                market="Over/Under",
+                specifier="total=1.5",
+                outcome="Over 1.5",
+                rationale=f"Goal tempo edge: {avg_o15:.0%} O1.5 rate, {avg_gpg:.2f} goals/gm.",
+            )
+        return None  # Skip low-tempo coin flips
+
+    if (h.goals_last_5 + a.goals_last_5) >= 10:
+        return Selection(
+            fixture=fixture,
+            market="Over/Under",
+            specifier="total=1.5",
+            outcome="Over 1.5",
+            rationale="Balanced ranks with solid combined goal output.",
+        )
+
+    return None
 
 
 class AIScout:

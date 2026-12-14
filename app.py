@@ -7,6 +7,9 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
+from data.storage import load_slips, update_slip_by_id
+from engine.post_mortem import compute_post_mortem_stats, score_slip
+from models.domain import Fixture, LegAudit, Selection, TeamMetrics
 from booker.odds_auditor import AuditedLeg, run_hostile_audit
 from data.fetcher import FootballDataFetcher
 from data.storage import load_slips
@@ -63,6 +66,18 @@ def _render_audit_results(
                     "Home L5": "-".join(f.home.last_5),
                     "Away L5": "-".join(f.away.last_5),
                     "H2H Draw %": f"{f.h2h_draw_rate:.0%}",
+                    "O1.5 Rate": (
+                        f"{((f.home.over_15_rate_last_5 + f.away.over_15_rate_last_5) / 2):.0%}"
+                        if f.home.over_15_rate_last_5 is not None
+                        and f.away.over_15_rate_last_5 is not None
+                        else "—"
+                    ),
+                    "Goals/Gm": (
+                        f"{((f.home.avg_total_goals_last_5 + f.away.avg_total_goals_last_5) / 2):.2f}"
+                        if f.home.avg_total_goals_last_5 is not None
+                        and f.away.avg_total_goals_last_5 is not None
+                        else "—"
+                    ),
                     "Market": sel.market,
                     "Pick": sel.outcome,
                     "Live Odds": str(sel.odds or "—"),
@@ -262,3 +277,124 @@ with tab_history:
                     use_container_width=True,
                     hide_index=True,
                 )
+
+
+tab_auto, tab_json, tab_history, tab_pm = st.tabs(
+    ["Auto-Scout Pipeline", "Paste JSON & Live Audit", "Slip History", "Post-Mortem Scorer"]
+)
+
+# --- TAB 4: AUTOMATED POST-MORTEM SCORER ---
+with tab_pm:
+    st.caption(
+        "Fetches full-time scores from football-data.org for your saved slips, grades every leg "
+        "WON/LOST/VOID, and tracks hit rates by market and rule."
+    )
+    slips = load_slips()
+
+    if not slips:
+        st.info("No saved slips found in data/slips_history.json yet.")
+    else:
+        if st.button("Fetch Final Scores & Grade Saved Slips", type="primary", key="pm_grade_all"):
+            try:
+                fetcher = FootballDataFetcher()
+                with st.spinner(f"Fetching finished scores for {len(slips)} slip(s)..."):
+                    for slip in slips:
+                        scored = score_slip(slip, fetcher, force_refresh=True)
+                        update_slip_by_id(slip.id, scored)
+                st.success("All saved slips updated with latest full-time scores.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Post-mortem fetch error: {exc}")
+
+        stats = compute_post_mortem_stats(slips)
+
+        m1, m2, m3, m4, m5 = st.columns(5)
+        m1.metric("Leg Hit Rate", f"{stats['overall_hit_rate']}%")
+        m2.metric("Legs Won", stats["won"])
+        m3.metric("Legs Lost", stats["lost"])
+        m4.metric("Pending", stats["pending"])
+        m5.metric("Full Slips Won", f"{stats['slips_won']} / {stats['slips_settled']}")
+
+        c_mkt, c_rule = st.columns(2)
+        with c_mkt:
+            st.subheader("Hit Rate by Market")
+            if stats["by_market"]:
+                st.dataframe(pd.DataFrame(stats["by_market"]), use_container_width=True, hide_index=True)
+            else:
+                st.caption("Grade at least one finished leg to populate market accuracy.")
+
+        with c_rule:
+            st.subheader("Hit Rate by Rule & Failure Tags")
+            if stats["by_rule"]:
+                st.dataframe(pd.DataFrame(stats["by_rule"]), use_container_width=True, hide_index=True)
+            else:
+                st.caption("New slips log all passed rules automatically; grade them to track rule accuracy.")
+            if stats["failure_tags"]:
+                st.dataframe(pd.DataFrame(stats["failure_tags"]), use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.subheader("Slip-by-Slip Audit & Manual Override")
+        for slip in reversed(slips):
+            audits = slip.audits or [
+                LegAudit(home=p.home, away=p.away, market=p.market, outcome=p.outcome)
+                for p in slip.picks
+            ]
+            won_c = sum(1 for a in audits if a.status == "WON")
+            lost_c = sum(1 for a in audits if a.status == "LOST")
+            label = (
+                f"{slip.id} | Code: {slip.booking_code or 'N/A'} | "
+                f"{slip.created_at[:10]} | {won_c}W - {lost_c}L / {len(audits)} legs"
+            )
+            with st.expander(label):
+                st.dataframe(
+                    pd.DataFrame([a.model_dump() for a in audits]),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+
+                # Manual score / rule-tag editor (useful for secondary leagues & 2UP early payouts)
+                leg_labels = [f"{a.home} vs {a.away} ({a.market}: {a.outcome})" for a in audits]
+                sel_idx = st.selectbox(
+                    "Edit leg grade or tag loss rule",
+                    range(len(audits)),
+                    format_func=lambda idx: leg_labels[idx],
+                    key=f"pm_select_{slip.id}",
+                )
+                chosen_audit = audits[sel_idx]
+
+                e1, e2, e3 = st.columns(3)
+                new_score = e1.text_input(
+                    "Final Score", value=chosen_audit.final_score, key=f"pm_score_{slip.id}_{sel_idx}"
+                )
+                status_opts: list[str] = ["WON", "LOST", "VOID", "PENDING"]
+                new_status = e2.selectbox(
+                    "Status",
+                    status_opts,
+                    index=status_opts.index(chosen_audit.status),
+                    key=f"pm_status_{slip.id}_{sel_idx}",
+                )
+                new_tag = e3.text_input(
+                    "Post-Mortem Rule Tag (e.g. RULE_19_LOW_TEMPO)",
+                    value=chosen_audit.rule_tag,
+                    key=f"pm_tag_{slip.id}_{sel_idx}",
+                )
+                new_notes = st.text_input(
+                    "Notes", value=chosen_audit.notes, key=f"pm_notes_{slip.id}_{sel_idx}"
+                )
+
+                if st.button("Save Leg Audit", key=f"pm_save_{slip.id}_{sel_idx}"):
+                    audits[sel_idx] = LegAudit.model_validate(
+                        {
+                            "home": chosen_audit.home,
+                            "away": chosen_audit.away,
+                            "market": chosen_audit.market,
+                            "outcome": chosen_audit.outcome,
+                            "final_score": new_score,
+                            "status": new_status,
+                            "rule_tag": new_tag,
+                            "notes": new_notes,
+                        }
+                    )
+                    update_slip_by_id(slip.id, slip.model_copy(update={"audits": audits}))
+                    st.success("Leg audit saved.")
+                    st.rerun()

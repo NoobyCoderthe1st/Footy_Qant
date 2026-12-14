@@ -81,10 +81,12 @@ class FootballDataFetcher:
         date_str: str,
         cache_key: str,
         retries: int = 2,
+        force_refresh: bool = False,
     ) -> dict[str, Any]:
-        cached = get_cached(date_str, cache_key)
-        if cached is not None:
-            return cached
+        if not force_refresh:
+            cached = get_cached(date_str, cache_key)
+            if cached is not None:
+                return cached
 
         for attempt in range(retries + 1):
             self._wait_if_throttled()
@@ -255,7 +257,9 @@ class FootballDataFetcher:
         
         h_form, h_goals_5, h_cs = self._compute_recent_metrics(finished_matches, int(home_id))
         a_form, a_goals_5, a_cs = self._compute_recent_metrics(finished_matches, int(away_id))
-        
+        h_ga_5, h_avg_tg, h_o15 = self._compute_goal_profile(finished_matches, int(home_id))
+        a_ga_5, a_avg_tg, a_o15 = self._compute_goal_profile(finished_matches, int(away_id))
+
         if not h_form:
             h_form = self._parse_form(h_row.get("form"))
             h_goals_5 = self._estimate_goals_last_5(h_row)
@@ -276,6 +280,9 @@ class FootballDataFetcher:
                 last_match_clean_sheet=h_cs,
                 goals_last_5=h_goals_5,
                 xg_last_5=float(h_goals_5),
+                goals_conceded_last_5=h_ga_5,
+                avg_total_goals_last_5=h_avg_tg,
+                over_15_rate_last_5=h_o15,
             ),
             away=TeamMetrics(
                 name=away_team.get("shortName") or away_team["name"],
@@ -284,6 +291,9 @@ class FootballDataFetcher:
                 last_match_clean_sheet=a_cs,
                 goals_last_5=a_goals_5,
                 xg_last_5=float(a_goals_5),
+                goals_conceded_last_5=a_ga_5,
+                avg_total_goals_last_5=a_avg_tg,
+                over_15_rate_last_5=a_o15,
             ),
             h2h_played=h2h_played,
             h2h_draws=h2h_draws,
@@ -343,3 +353,69 @@ class FootballDataFetcher:
                 break
 
         return form, goals_scored, last_clean_sheet
+
+
+    def fetch_finished_matches_by_date_range(
+        self, date_from: str, date_to: str, force_refresh: bool = True
+    ) -> list[dict[str, Any]]:
+        """Fetches FINISHED matches across a date window (max 10 days per v4 limit)."""
+        payload = self._get_json(
+            "matches",
+            {
+                "dateFrom": date_from,
+                "dateTo": date_to,
+                "status": "FINISHED",
+            },
+            date_from,
+            f"fd_results_{date_from}_{date_to}",
+            force_refresh=force_refresh,
+        )
+        return payload.get("matches", [])
+
+    @staticmethod
+    def _compute_goal_profile(
+        finished_matches: list[dict[str, Any]], team_id: int
+    ) -> tuple[int, Optional[float], Optional[float]]:
+        """
+        From a team's last 5 finished league matches, returns:
+        (goals_conceded_last_5, avg_total_goals_last_5, over_15_rate_last_5).
+        """
+        team_games = [
+            m for m in finished_matches
+            if m.get("homeTeam", {}).get("id") == team_id
+            or m.get("awayTeam", {}).get("id") == team_id
+        ]
+        team_games.sort(key=lambda m: m.get("utcDate", ""), reverse=True)
+
+        games_counted = 0
+        goals_conceded = 0
+        total_match_goals = 0
+        over_15_hits = 0
+
+        for m in team_games:
+            ft = m.get("score", {}).get("fullTime", {})
+            h_goals, a_goals = ft.get("home"), ft.get("away")
+            if not isinstance(h_goals, int) or not isinstance(a_goals, int):
+                continue
+
+            is_home = m.get("homeTeam", {}).get("id") == team_id
+            ga = a_goals if is_home else h_goals
+            match_total = h_goals + a_goals
+
+            goals_conceded += ga
+            total_match_goals += match_total
+            if match_total >= 2:
+                over_15_hits += 1
+
+            games_counted += 1
+            if games_counted == 5:
+                break
+
+        if games_counted == 0:
+            return 5, None, None
+
+        return (
+            goals_conceded,
+            round(total_match_goals / games_counted, 2),
+            round(over_15_hits / games_counted, 2),
+        )

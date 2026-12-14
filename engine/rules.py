@@ -145,19 +145,15 @@ def rule_12_implied_probability_floor(sel: Selection) -> RuleResult:
 
 
 def rule_13_sub_115_tax(sel: Selection) -> RuleResult:
-    """Veto sub-1.15 in Tier 2+, or sub-1.10 anywhere unless top-tier mismatch (rank gap >= 14)."""
-    if sel.odds is None:
-        return RuleResult(rule_id="RULE_13", passed=True, reason="Odds not attached.")
-    if sel.fixture.league_tier >= 2 and sel.odds < Decimal("1.15"):
-        return RuleResult(rule_id="RULE_13", passed=False, reason=f"Sub-1.15 tax ({sel.odds}) in Tier {sel.fixture.league_tier}.")
-    if sel.odds < Decimal("1.10"):
-        rank_gap = abs(sel.fixture.home.rank - sel.fixture.away.rank)
-        if sel.fixture.league_tier != 1 or rank_gap < 14:
-            return RuleResult(rule_id="RULE_13", passed=False, reason=f"Sub-1.10 dead-weight odds ({sel.odds}).")
-    return RuleResult(rule_id="RULE_13", passed=True, reason="Odds pass value floor.")
-
-
+    if sel.odds is not None and sel.odds < Decimal("1.15"):
+        return RuleResult(
+            rule_id="RULE_13",
+            passed=False,
+            reason=f"Sub-1.15 odds tax ({sel.odds} < 1.15).",
+        )
+    return RuleResult(rule_id="RULE_13", passed=True, reason="Odds meet 1.15 floor.")
 # --- TACTICAL & GAME-STATE MECHANICS (14 - 17) ---
+
 
 def rule_14_xg_regression_check(sel: Selection) -> RuleResult:
     """Veto backing a team on a 4+ win streak overperforming xG by >= 4.0 goals in L5."""
@@ -206,15 +202,59 @@ def rule_18_early_lead_lockout(sel: Selection) -> RuleResult:
     return RuleResult(rule_id="RULE_18", passed=True, reason="No 1-0 lockout profile.")
 
 
-def rule_19_shot_volume_floor(sel: Selection) -> RuleResult:
-    """Over 1.5 requires combined >=24 shots/game and >=8 shots on target/game."""
-    if sel.market == "Over/Under" and sel.outcome == "Over 1.5":
-        f = sel.fixture
-        total_shots = f.home.avg_shots_last_5 + f.away.avg_shots_last_5
-        total_sot = f.home.avg_sot_last_5 + f.away.avg_sot_last_5
-        if total_shots < 24.0 or total_sot < 8.0:
-            return RuleResult(rule_id="RULE_19", passed=False, reason=f"Low volume: {total_shots:.1f} shots / {total_sot:.1f} SOT.")
-    return RuleResult(rule_id="RULE_19", passed=True, reason="Shot volume meets floor.")
+def rule_19_shot_and_goal_volume(sel: Selection) -> RuleResult:
+    if sel.market != "Over/Under" or "Under" in sel.outcome:
+        return RuleResult(rule_id="RULE_19", passed=True, reason="Not an Over goals pick.")
+
+    h, a = sel.fixture.home, sel.fixture.away
+    combined_shots = h.avg_shots_last_5 + a.avg_shots_last_5
+    combined_sot = h.avg_sot_last_5 + a.avg_sot_last_5
+
+    if combined_shots < 22.0 or combined_sot < 7.5:
+        return RuleResult(
+            rule_id="RULE_19",
+            passed=False,
+            reason=f"Low volume: {combined_shots:.1f} shots / {combined_sot:.1f} SOT.",
+        )
+
+    # Real finished-match goal tempo check (fixes default shot bypass)
+    if h.over_15_rate_last_5 is not None and a.over_15_rate_last_5 is not None:
+        avg_o15 = (h.over_15_rate_last_5 + a.over_15_rate_last_5) / 2
+        avg_gpg = (
+            (h.avg_total_goals_last_5 or 0.0) + (a.avg_total_goals_last_5 or 0.0)
+        ) / 2
+
+        min_rate = 0.80 if "2.5" in sel.outcome else 0.70
+        min_gpg = 2.8 if "2.5" in sel.outcome else 2.2
+
+        if h.over_15_rate_last_5 < 0.40 or a.over_15_rate_last_5 < 0.40:
+            return RuleResult(
+                rule_id="RULE_19",
+                passed=False,
+                reason=(
+                    f"Low-scoring anchor: O1.5 rates "
+                    f"{h.over_15_rate_last_5:.0%} vs {a.over_15_rate_last_5:.0%}."
+                ),
+            )
+
+        if avg_o15 < min_rate or avg_gpg < min_gpg:
+            return RuleResult(
+                rule_id="RULE_19",
+                passed=False,
+                reason=f"Weak goal tempo: {avg_o15:.0%} O1.5 rate, {avg_gpg:.2f} goals/gm.",
+            )
+
+        return RuleResult(
+            rule_id="RULE_19",
+            passed=True,
+            reason=f"Strong goal tempo: {avg_o15:.0%} O1.5 rate, {avg_gpg:.2f} goals/gm.",
+        )
+
+    return RuleResult(
+        rule_id="RULE_19",
+        passed=True,
+        reason=f"Shot volume OK ({combined_shots:.1f} shots / {combined_sot:.1f} SOT).",
+    )
 
 
 def rule_20_relegation_six_pointer(sel: Selection) -> RuleResult:
@@ -254,7 +294,7 @@ MATCH_RULES = [
     rule_16_style_clash,
     rule_17_weather_and_turf,
     rule_18_early_lead_lockout,
-    rule_19_shot_volume_floor,
+    rule_19_shot_and_goal_volume,
     rule_20_relegation_six_pointer,
     rule_24_one_reason_cut,
 ]

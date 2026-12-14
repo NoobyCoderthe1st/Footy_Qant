@@ -24,6 +24,9 @@ class TeamMetrics(BaseModel):
     last_5: list[FormChar] = Field(min_length=1, max_length=5)
     last_match_clean_sheet: bool = False
     goals_last_5: int = Field(ge=0, default=5)
+    goals_conceded_last_5: int = Field(ge=0, default=5)
+    avg_total_goals_last_5: Optional[float] = Field(default=None, ge=0.0)
+    over_15_rate_last_5: Optional[float] = Field(default=None, ge=0.0, le=1.0)
     xg_last_5: float = Field(ge=0.0, default=5.0)
     avg_shots_last_5: float = Field(ge=0.0, default=13.0)
     avg_sot_last_5: float = Field(ge=0.0, default=4.5)
@@ -138,14 +141,15 @@ class Pick(BaseModel):
     specifier: Optional[str] = None
     est_odds: float = Field(default=1.20, gt=1.0)
     reasoning: str = ""
+    league: Optional[str] = None
+    kickoff: Optional[str] = None
+    rules_checked: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def require_specifier_for_totals(self) -> "Pick":
         if "Over/Under" in self.market and not self.specifier:
             raise ValueError(f"Market '{self.market}' requires a specifier (e.g. 'total=1.5').")
         return self
-
-
 class Rule(BaseModel):
     id: str
     description: str = Field(min_length=5)
@@ -158,11 +162,15 @@ class Slip(BaseModel):
     created_at: str
     picks: list[Pick] = Field(min_length=1)
     booking_code: Optional[str] = None
+    audits: list[LegAudit] = Field(default_factory=list)
 
 
 class LegAudit(BaseModel):
     home: str
     away: str
-    final_score: str
-    status: Literal["WON", "LOST", "VOID"]
+    market: str = ""
+    outcome: str = ""
+    final_score: str = "—"
+    status: Literal["WON", "LOST", "VOID", "PENDING"] = "PENDING"
+    rule_tag: str = ""
     notes: str = ""

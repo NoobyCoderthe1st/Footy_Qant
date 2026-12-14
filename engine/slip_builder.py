@@ -85,6 +85,9 @@ def book_audited_legs(legs: list[AuditedLeg], save_history: bool = True) -> str:
                 specifier=leg.report.selection.specifier,
                 est_odds=float(leg.report.selection.odds or 1.20),
                 reasoning=leg.report.selection.rationale,
+                league=leg.report.selection.fixture.league,
+                kickoff=leg.report.selection.fixture.kickoff.isoformat(),
+                rules_checked=[r.rule_id for r in leg.report.results if r.passed],
             )
             for leg in legs
         ]
