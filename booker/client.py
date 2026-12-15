@@ -1,12 +1,16 @@
-import time
-from curl_cffi import requests
-from difflib import SequenceMatcher
 import json
-import sys
 import re
-from pathlib import Path
-from curl_cffi.requests.exceptions import RequestException
+import socket
+import sys
+import time
 from decimal import Decimal, InvalidOperation
+from difflib import SequenceMatcher
+from pathlib import Path
+from typing import Optional
+
+from curl_cffi import requests
+from curl_cffi.const import CurlOpt
+from curl_cffi.requests.exceptions import RequestException
 
 BASE_URL = "https://www.football.com/api/ng"
 HEADERS = {
@@ -16,11 +20,60 @@ HEADERS = {
     "Referer": "https://www.football.com/ng/",
 }
 
+_DNS_CACHE: dict[str, str] = {}
+
+
+def _resolve_host_via_doh(host: str) -> Optional[str]:
+    """Resolves a hostname via system DNS first, falling back to 8.8.8.8 / 1.1.1.1 DoH."""
+    if host in _DNS_CACHE:
+        return _DNS_CACHE[host]
+
+    try:
+        ip = socket.gethostbyname(host)
+        if ip:
+            _DNS_CACHE[host] = ip
+            return ip
+    except OSError:
+        pass
+
+    for doh_url in (
+        "https://8.8.8.8/resolve",
+        "https://1.1.1.1/dns-query",
+    ):
+        try:
+            res = requests.get(
+                doh_url,
+                params={"name": host, "type": "A"},
+                headers={"Accept": "application/dns-json"},
+                timeout=5,
+            )
+            if res.status_code != 200:
+                continue
+            answers = res.json().get("Answer") or []
+            for ans in answers:
+                if ans.get("type") == 1 and ans.get("data"):
+                    ip = str(ans["data"]).strip()
+                    _DNS_CACHE[host] = ip
+                    return ip
+        except Exception:
+            continue
+
+    return None
+
+
 def _request_with_retry(
     method: str, url: str, retries: int = 3, backoff: float = 1.0, **kwargs
 ):
-    """Calls requests.get/post with retries on transient network or DNS errors."""
+    """Calls requests.get/post with DoH DNS fallback and retries on transient network errors."""
     request_fn = requests.get if method.upper() == "GET" else requests.post
+    kwargs.setdefault("timeout", 10)
+
+    if "www.football.com" in url:
+        resolved_ip = _resolve_host_via_doh("www.football.com")
+        if resolved_ip:
+            curl_opts = dict(kwargs.get("curl_options") or {})
+            curl_opts[CurlOpt.RESOLVE] = [f"www.football.com:443:{resolved_ip}"]
+            kwargs["curl_options"] = curl_opts
 
     for attempt in range(1, retries + 1):
         try:

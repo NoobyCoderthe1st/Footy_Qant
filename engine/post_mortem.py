@@ -4,6 +4,7 @@ from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Any, Literal, Optional
 
+from booker.sportradar_client import SportradarGismoClient, resolve_event_id
 from data.fetcher import FootballDataFetcher
 from models.domain import LegAudit, Pick, Slip
 
@@ -76,6 +77,12 @@ def grade_pick(pick: Pick, home_goals: int, away_goals: int) -> tuple[GradeStatu
     return "VOID", f"Unrecognized market '{pick.market}'."
 
 
+def grade_pick_from_score(pick: Pick, home_goals: int, away_goals: int) -> GradeStatus:
+    """Convenience wrapper returning only the WON/LOST/VOID status."""
+    status, _ = grade_pick(pick, home_goals, away_goals)
+    return status
+
+
 def match_pick_to_finished_game(
     pick: Pick, finished_matches: list[dict[str, Any]], threshold: float = 0.62
 ) -> Optional[dict[str, Any]]:
@@ -127,61 +134,158 @@ def _slip_date_window(slip: Slip) -> tuple[str, str]:
     return start.isoformat(), end.isoformat()
 
 
+def _build_audit_entry(
+    pick: Pick,
+    prior: Optional[LegAudit],
+    final_score: str,
+    status: Literal["WON", "LOST", "VOID", "PENDING"],
+    notes: str,
+    event_id: Optional[str] = None,
+) -> LegAudit:
+    kwargs: dict[str, Any] = {
+        "home": pick.home,
+        "away": pick.away,
+        "market": pick.market,
+        "outcome": pick.outcome,
+        "final_score": final_score,
+        "status": status,
+        "rule_tag": prior.rule_tag if prior else "",
+        "notes": notes,
+    }
+    if "specifier" in LegAudit.model_fields:
+        kwargs["specifier"] = pick.specifier
+    if "event_id" in LegAudit.model_fields:
+        kwargs["event_id"] = event_id or getattr(pick, "event_id", None)
+    return LegAudit(**kwargs)
+
+def _merge_notes(prior: Optional[LegAudit], auto_note: str) -> str:
+    if prior and prior.notes and not prior.notes.startswith("Awaiting FT score"):
+        return prior.notes
+    return auto_note
+
 def score_slip(
     slip: Slip,
-    fetcher: FootballDataFetcher,
+    fetcher: Optional[FootballDataFetcher],
     force_refresh: bool = True,
+    sr_client: Optional[SportradarGismoClient] = None,
+    progress_callback: Optional[Any] = None,
 ) -> Slip:
-    """Fetches final scores for a saved Slip and updates its LegAudit list."""
-    date_from, date_to = _slip_date_window(slip)
-    finished_matches = fetcher.fetch_finished_matches_by_date_range(
-        date_from, date_to, force_refresh=force_refresh
-    )
+    """Fetches final scores from football-data.org (with Sportradar Gismo fallback) to grade a Slip."""
+    finished_matches: list[dict[str, Any]] = []
+    if fetcher is not None:
+        try:
+            date_from, date_to = _slip_date_window(slip)
+            finished_matches = fetcher.fetch_finished_matches_by_date_range(
+                date_from, date_to, force_refresh=force_refresh
+            )
+        except Exception:
+            finished_matches = []
 
     existing_by_pair = {
         (a.home.lower(), a.away.lower()): a for a in slip.audits
     }
     updated_audits: list[LegAudit] = []
+    active_sr: Optional[SportradarGismoClient] = sr_client
+    total_picks = max(1, len(slip.picks))
 
-    for pick in slip.picks:
+    for idx, pick in enumerate(slip.picks):
+        if callable(progress_callback):
+            progress_callback(idx, total_picks, f"{pick.home} vs {pick.away}")
+
         prior = existing_by_pair.get((pick.home.lower(), pick.away.lower()))
-        matched = match_pick_to_finished_game(pick, finished_matches)
+        matched = match_pick_to_finished_game(pick, finished_matches) if finished_matches else None
 
+        # 1. Primary grading via football-data.org (12 major leagues)
         if matched is not None:
             ft = matched.get("score", {}).get("fullTime", {})
             hg, ag = ft.get("home"), ft.get("away")
             if isinstance(hg, int) and isinstance(ag, int):
                 status, auto_note = grade_pick(pick, hg, ag)
                 updated_audits.append(
-                    LegAudit(
-                        home=pick.home,
-                        away=pick.away,
-                        market=pick.market,
-                        outcome=pick.outcome,
+                    _build_audit_entry(
+                        pick,
+                        prior,
                         final_score=f"{hg}-{ag}",
                         status=status,
-                        rule_tag=prior.rule_tag if prior else "",
                         notes=(prior.notes if prior and prior.notes else auto_note),
                     )
                 )
                 continue
 
-        # Preserve manual grade if previously entered; otherwise mark PENDING
+        # 2. Preserve manual grade if previously entered
         if prior is not None and prior.status != "PENDING":
             updated_audits.append(prior)
-        else:
-            updated_audits.append(
-                LegAudit(
-                    home=pick.home,
-                    away=pick.away,
-                    market=pick.market,
-                    outcome=pick.outcome,
-                    final_score=prior.final_score if prior else "—",
-                    status="PENDING",
-                    rule_tag=prior.rule_tag if prior else "",
-                    notes=prior.notes if prior else "Awaiting FT score (or outside v4 leagues).",
-                )
+            continue
+
+        # 3. Secondary-league fallback via Sportradar Gismo
+        resolved_eid: Optional[str] = getattr(pick, "event_id", None) or resolve_event_id(
+            pick.home, pick.away
+        )
+        if resolved_eid:
+            if active_sr is None:
+                active_sr = SportradarGismoClient()
+            slip_date = (
+                pick.kickoff[:10]
+                if pick.kickoff
+                else (slip.created_at[:10] if slip.created_at else date.today().isoformat())
             )
+            try:
+                sr_res = active_sr.fetch_match_result(
+                    resolved_eid, slip_date, force_refresh=force_refresh
+                )
+            except Exception:
+                sr_res = None
+
+            if sr_res is not None:
+                hg, ag, state = sr_res
+                if "event_id" in type(pick).model_fields and not getattr(pick, "event_id", None):
+                    pick.event_id = resolved_eid
+
+                if state == "VOID":
+                    updated_audits.append(
+                        _build_audit_entry(
+                            pick,
+                            prior,
+                            final_score="VOID",
+                            status="VOID",
+                            notes=(
+                                prior.notes
+                                if prior and prior.notes
+                                else "Match cancelled/walkover (Sportradar)."
+                            ),
+                            event_id=resolved_eid,
+                        )
+                    )
+                    continue
+
+                if state == "ENDED" and isinstance(hg, int) and isinstance(ag, int):
+                    status, auto_note = grade_pick(pick, hg, ag)
+                    updated_audits.append(
+                        _build_audit_entry(
+                            pick,
+                            prior,
+                            final_score=f"{hg}-{ag}",
+                            status=status,
+                            notes=(prior.notes if prior and prior.notes else auto_note),
+                            event_id=resolved_eid,
+                        )
+                    )
+                    continue
+
+        # 4. Otherwise keep PENDING
+        updated_audits.append(
+            _build_audit_entry(
+                pick,
+                prior,
+                final_score=prior.final_score if prior else "—",
+                status="PENDING",
+                notes=prior.notes if prior else "Awaiting FT score.",
+                event_id=resolved_eid,
+            )
+        )
+
+    if callable(progress_callback):
+        progress_callback(total_picks, total_picks, "Done")
 
     return slip.model_copy(update={"audits": updated_audits})
 

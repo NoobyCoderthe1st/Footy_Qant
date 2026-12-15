@@ -10,7 +10,10 @@
         "outcome": "Home or Draw",
         "specifier": null,
         "est_odds": 1.11,
-        "reasoning": "Home rank edge (7 vs 14)."
+        "reasoning": "Home rank edge (7 vs 14).",
+        "league": null,
+        "kickoff": null,
+        "rules_checked": []
       },
       {
         "home": "SL Benfica",
@@ -19,7 +22,10 @@
         "outcome": "Over 1.5",
         "specifier": "total=1.5",
         "est_odds": 1.15,
-        "reasoning": "Balanced table ranks; targeting 2+ goals."
+        "reasoning": "Balanced table ranks; targeting 2+ goals.",
+        "league": null,
+        "kickoff": null,
+        "rules_checked": []
       },
       {
         "home": "Atalanta",
@@ -28,7 +34,10 @@
         "outcome": "Over 1.5",
         "specifier": "total=1.5",
         "est_odds": 1.19,
-        "reasoning": "Balanced table ranks; targeting 2+ goals."
+        "reasoning": "Balanced table ranks; targeting 2+ goals.",
+        "league": null,
+        "kickoff": null,
+        "rules_checked": []
       },
       {
         "home": "Hull City",
@@ -37,7 +46,10 @@
         "outcome": "Over 1.5",
         "specifier": "total=1.5",
         "est_odds": 1.3,
-        "reasoning": "Balanced table ranks; targeting 2+ goals."
+        "reasoning": "Balanced table ranks; targeting 2+ goals.",
+        "league": null,
+        "kickoff": null,
+        "rules_checked": []
       },
       {
         "home": "Espanyol",
@@ -46,9 +58,64 @@
         "outcome": "Over 1.5",
         "specifier": "total=1.5",
         "est_odds": 1.35,
-        "reasoning": "Balanced table ranks; targeting 2+ goals."
+        "reasoning": "Balanced table ranks; targeting 2+ goals.",
+        "league": null,
+        "kickoff": null,
+        "rules_checked": []
       }
     ],
-    "booking_code": "VS944D"
+    "booking_code": "VS944D",
+    "audits": [
+      {
+        "home": "Juventus",
+        "away": "Monza",
+        "market": "Double Chance",
+        "outcome": "Home or Draw",
+        "final_score": "1-2",
+        "status": "LOST",
+        "rule_tag": "",
+        "notes": "Awaiting FT score (or outside v4 leagues)."
+      },
+      {
+        "home": "SL Benfica",
+        "away": "Braga",
+        "market": "Over/Under",
+        "outcome": "Over 1.5",
+        "final_score": "3-2",
+        "status": "WON",
+        "rule_tag": "",
+        "notes": "Awaiting FT score (or outside v4 leagues)."
+      },
+      {
+        "home": "Atalanta",
+        "away": "Genoa",
+        "market": "Over/Under",
+        "outcome": "Over 1.5",
+        "final_score": "3-0",
+        "status": "WON",
+        "rule_tag": "",
+        "notes": "Awaiting FT score (or outside v4 leagues)."
+      },
+      {
+        "home": "Hull City",
+        "away": "Tottenham",
+        "market": "Over/Under",
+        "outcome": "Over 1.5",
+        "final_score": "2-0",
+        "status": "WON",
+        "rule_tag": "",
+        "notes": "Awaiting FT score (or outside v4 leagues)."
+      },
+      {
+        "home": "Espanyol",
+        "away": "Celta",
+        "market": "Over/Under",
+        "outcome": "Over 1.5",
+        "final_score": "1-1",
+        "status": "WON",
+        "rule_tag": "",
+        "notes": "Awaiting FT score (or outside v4 leagues)."
+      }
+    ]
   }
 ]

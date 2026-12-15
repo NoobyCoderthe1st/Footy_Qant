@@ -35,7 +35,10 @@ class TeamMetrics(BaseModel):
     is_pragmatic_low_block: bool = False
     attacking_injuries: int = Field(ge=0, default=0)
     missing_key_spine: bool = False  # Starting GK, primary CB, or sole #6
-
+    home_attack_rate: Optional[float] = None
+    home_concede_rate: Optional[float] = None
+    away_attack_rate: Optional[float] = None
+    away_concede_rate: Optional[float] = None
 
 class ScoutFlags(BaseModel):
     """Qualitative signals populated by engine/ai_scout.py."""
@@ -80,8 +83,9 @@ class Fixture(BaseModel):
     def is_relegation_six_pointer(self) -> bool:
         cutoff = self.league_size - 3
         return self.home.rank >= cutoff and self.away.rank >= cutoff
+    is_derby: bool = False
 
-
+    
 class Selection(BaseModel):
     fixture: Fixture
     market: MarketType

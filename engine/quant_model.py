@@ -1,0 +1,390 @@
+import math
+from decimal import Decimal
+from typing import Literal, Optional
+
+from pydantic import BaseModel, Field
+
+from booker.odds_auditor import AuditedLeg
+from models.domain import Fixture, Selection
+
+GameScript = Literal[
+    "HOME_SIEGE",
+    "AWAY_CONTROL",
+    "OPEN_EXCHANGE",
+    "CAGE_GRIND",
+    "VOLATILE_TRAP",
+]
+
+LEAGUE_AVG_HOME_GOALS = 1.48
+LEAGUE_AVG_AWAY_GOALS = 1.16
+DIXON_COLES_RHO = -0.11
+
+
+class MatchFlowAnalysis(BaseModel):
+    fixture_id: str
+    match_label: str
+    lambda_home: float
+    lambda_away: float
+    expected_total_goals: float
+    script: GameScript
+    script_rationale: str
+    prob_home: float
+    prob_draw: float
+    prob_away: float
+    prob_1x: float
+    prob_x2: float
+    prob_12: float
+    prob_over_15: float
+    prob_over_25: float
+    prob_btts: float
+    recommended_market: Optional[str] = None
+    recommended_outcome: Optional[str] = None
+    recommended_specifier: Optional[str] = None
+    recommended_prob: float = 0.0
+    confidence_score: float = 0.0
+
+
+class DailySlateVerdict(BaseModel):
+    possible_today: bool
+    headline: str
+    reason: str
+    selected_legs: list[AuditedLeg] = Field(default_factory=list)
+    total_odds: Decimal = Decimal("1.00")
+    combined_win_prob: float = 0.0
+    expected_value: float = 0.0
+    analyses: dict[str, MatchFlowAnalysis] = Field(default_factory=dict)
+
+
+def _poisson_pmf(k: int, lam: float) -> float:
+    return (lam**k) * math.exp(-lam) / math.factorial(k)
+
+
+def _dixon_coles_tau(x: int, y: int, lam_h: float, lam_a: float, rho: float) -> float:
+    if x == 0 and y == 0:
+        return max(0.01, 1.0 - lam_h * lam_a * rho)
+    if x == 0 and y == 1:
+        return max(0.01, 1.0 + lam_h * rho)
+    if x == 1 and y == 0:
+        return max(0.01, 1.0 + lam_a * rho)
+    if x == 1 and y == 1:
+        return max(0.01, 1.0 - rho)
+    return 1.0
+
+
+def _form_momentum_multiplier(last_5: list[str]) -> float:
+    """Weights recent matches heavier (oldest -> newest) into a [0.86, 1.14] scalar."""
+    if not last_5:
+        return 1.0
+    weights = [0.6, 0.8, 1.0, 1.2, 1.4][-len(last_5):]
+    pts_map = {"W": 3.0, "D": 1.0, "L": 0.0}
+    earned = sum(pts_map.get(c, 1.0) * w for c, w in zip(last_5, weights))
+    max_pts = 3.0 * sum(weights)
+    ratio = earned / max(0.1, max_pts)
+    return 0.86 + (0.28 * ratio)
+
+
+def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
+    """Combines venue-split attack/defense rates, L5 goal volume, and form momentum."""
+    h = fixture.home
+    a = fixture.away
+
+    h_att = h.home_attack_rate if h.home_attack_rate is not None else (h.goals_last_5 / 5.0)
+    h_def = h.home_concede_rate if h.home_concede_rate is not None else (h.goals_conceded_last_5 / 5.0)
+    a_att = a.away_attack_rate if a.away_attack_rate is not None else (a.goals_last_5 / 5.0)
+    a_def = a.away_concede_rate if a.away_concede_rate is not None else (a.goals_conceded_last_5 / 5.0)
+
+    h_recent_att = (h.xg_last_5 if h.xg_last_5 is not None else h.goals_last_5) / 5.0
+    a_recent_att = (a.xg_last_5 if a.xg_last_5 is not None else a.goals_last_5) / 5.0
+    h_att_blend = 0.70 * h_att + 0.30 * h_recent_att
+    a_att_blend = 0.70 * a_att + 0.30 * a_recent_att
+
+    raw_lam_h = (h_att_blend / LEAGUE_AVG_HOME_GOALS) * (a_def / LEAGUE_AVG_HOME_GOALS) * LEAGUE_AVG_HOME_GOALS
+    raw_lam_a = (a_att_blend / LEAGUE_AVG_AWAY_GOALS) * (h_def / LEAGUE_AVG_AWAY_GOALS) * LEAGUE_AVG_AWAY_GOALS
+
+    h_mom = _form_momentum_multiplier(h.last_5)
+    a_mom = _form_momentum_multiplier(a.last_5)
+    rank_edge = (a.rank - h.rank) / max(10, fixture.league_size)
+
+    lam_h = raw_lam_h * h_mom * (1.0 + 0.14 * rank_edge)
+    lam_a = raw_lam_a * a_mom * (1.0 - 0.14 * rank_edge)
+
+    return round(max(0.25, min(lam_h, 3.60)), 3), round(max(0.20, min(lam_a, 3.20)), 3)
+
+
+def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
+    """Predicts exact match flow, scoreline distribution, and optimal market."""
+    lam_h, lam_a = _estimate_lambdas(fixture)
+    exp_total = round(lam_h + lam_a, 2)
+
+    matrix: list[list[float]] = []
+    norm = 0.0
+    for x in range(7):
+        row: list[float] = []
+        for y in range(7):
+            p = _poisson_pmf(x, lam_h) * _poisson_pmf(y, lam_a) * _dixon_coles_tau(x, y, lam_h, lam_a, DIXON_COLES_RHO)
+            row.append(p)
+            norm += p
+        matrix.append(row)
+
+    p_home = p_draw = p_away = p_o15 = p_o25 = p_btts = 0.0
+    for x in range(7):
+        for y in range(7):
+            p = matrix[x][y] / norm
+            if x > y:
+                p_home += p
+            elif x == y:
+                p_draw += p
+            else:
+                p_away += p
+
+            if x + y >= 2:
+                p_o15 += p
+            if x + y >= 3:
+                p_o25 += p
+            if x >= 1 and y >= 1:
+                p_btts += p
+
+    p_1x = p_home + p_draw
+    p_x2 = p_away + p_draw
+    p_12 = p_home + p_away
+
+    is_derby = bool(getattr(fixture, "is_derby", False))
+    h2h_draw_heavy = fixture.h2h_played >= 3 and fixture.h2h_draw_rate >= 0.45
+    rank_gap = fixture.away.rank - fixture.home.rank
+
+    script: GameScript
+    rationale: str
+    rec_market: Optional[str] = None
+    rec_outcome: Optional[str] = None
+    rec_spec: Optional[str] = None
+    rec_prob = 0.0
+
+    if is_derby or h2h_draw_heavy:
+        script = "VOLATILE_TRAP"
+        rationale = (
+            "Local derby or heavy H2H draw history distorts baseline form; high variance."
+        )
+    elif exp_total < 2.05 and p_draw >= 0.30:
+        script = "CAGE_GRIND"
+        rationale = (
+            f"Low projected tempo ({exp_total} xG) and {p_draw:.0%} draw likelihood; high 0-0 / 1-0 risk."
+        )
+    elif (lam_h - lam_a) >= 0.70 and rank_gap >= 5 and p_1x >= 0.78:
+        script = "HOME_SIEGE"
+        rationale = (
+            f"Home territorial control ({lam_h} vs {lam_a} xG, +{rank_gap} rank edge); "
+            f"1X holds {p_1x:.0%} probability."
+        )
+        if p_home >= 0.68 and (lam_h - lam_a) >= 1.10:
+            rec_market, rec_outcome, rec_prob = "1X2 - 2UP", "Home", p_home
+        else:
+            rec_market, rec_outcome, rec_prob = "Double Chance", "Home or Draw", p_1x
+    elif (lam_a - lam_h) >= 0.65 and (-rank_gap) >= 6 and p_x2 >= 0.76:
+        script = "AWAY_CONTROL"
+        rationale = (
+            f"Away tactical superiority ({lam_a} vs {lam_h} xG, +{-rank_gap} rank edge); "
+            f"X2 holds {p_x2:.0%} probability."
+        )
+        rec_market, rec_outcome, rec_prob = "Double Chance", "Draw or Away", p_x2
+    elif lam_h >= 1.15 and lam_a >= 1.10 and p_o15 >= 0.76:
+        script = "OPEN_EXCHANGE"
+        rationale = (
+            f"Two-way attacking tempo ({lam_h} + {lam_a} = {exp_total} xG); "
+            f"Over 1.5 projects at {p_o15:.0%}."
+        )
+        rec_market, rec_outcome, rec_spec, rec_prob = "Over/Under", "Over 1.5", "total=1.5", p_o15
+    elif p_o15 >= 0.78 and exp_total >= 2.45:
+        script = "OPEN_EXCHANGE"
+        rationale = f"Asymmetric high goal volume ({exp_total} xG); Over 1.5 projects at {p_o15:.0%}."
+        rec_market, rec_outcome, rec_spec, rec_prob = "Over/Under", "Over 1.5", "total=1.5", p_o15
+    else:
+        script = "CAGE_GRIND"
+        rationale = (
+            f"Balanced matchup ({lam_h} vs {lam_a} xG) with no dominant edge across 1X2, DC, or O1.5."
+        )
+
+    confidence = round(min(99.0, max(0.0, (rec_prob - 0.50) * 200.0)), 1) if rec_market else 0.0
+
+    return MatchFlowAnalysis(
+        fixture_id=fixture.fixture_id,
+        match_label=f"{fixture.home.name} vs {fixture.away.name}",
+        lambda_home=lam_h,
+        lambda_away=lam_a,
+        expected_total_goals=exp_total,
+        script=script,
+        script_rationale=rationale,
+        prob_home=round(p_home, 4),
+        prob_draw=round(p_draw, 4),
+        prob_away=round(p_away, 4),
+        prob_1x=round(p_1x, 4),
+        prob_x2=round(p_x2, 4),
+        prob_12=round(p_12, 4),
+        prob_over_15=round(p_o15, 4),
+        prob_over_25=round(p_o25, 4),
+        prob_btts=round(p_btts, 4),
+        recommended_market=rec_market,
+        recommended_outcome=rec_outcome,
+        recommended_specifier=rec_spec,
+        recommended_prob=round(rec_prob, 4),
+        confidence_score=confidence,
+    )
+
+
+def propose_frontier_selection(fixture: Fixture) -> Optional[Selection]:
+    """Builds a Selection only if MatchFlowAnalysis identifies a high-confidence game script."""
+    flow = analyze_match_flow(fixture)
+    if not flow.recommended_market or not flow.recommended_outcome:
+        return None
+    if flow.recommended_prob < 0.72:
+        return None
+
+    return Selection.model_validate(
+        {
+            "fixture": fixture,
+            "market": flow.recommended_market,
+            "outcome": flow.recommended_outcome,
+            "specifier": flow.recommended_specifier,
+        }
+    )
+
+
+def _resolve_selection_odds(sel: Selection) -> Optional[Decimal]:
+    """Reads top-level Selection.odds with fallback to market_ctx.current_odds."""
+    if sel.odds is not None:
+        return sel.odds
+    if sel.market_ctx is not None and sel.market_ctx.current_odds is not None:
+        return sel.market_ctx.current_odds
+    return None
+
+
+def _selection_model_prob(flow: MatchFlowAnalysis, sel: Selection) -> float:
+    mkt = sel.market.strip().lower()
+    out = sel.outcome.strip().lower()
+    if "1x2" in mkt:
+        if out in {"home", "1"}:
+            return flow.prob_home
+        if out in {"away", "2"}:
+            return flow.prob_away
+        if out in {"draw", "x"}:
+            return flow.prob_draw
+    if "double chance" in mkt or mkt == "dc":
+        if out in {"home or draw", "1x"}:
+            return flow.prob_1x
+        if out in {"draw or away", "x2"}:
+            return flow.prob_x2
+        if out in {"home or away", "12"}:
+            return flow.prob_12
+    if "over/under" in mkt:
+        if "1.5" in out or "1.5" in (sel.specifier or ""):
+            return flow.prob_over_15
+        if "2.5" in out or "2.5" in (sel.specifier or ""):
+            return flow.prob_over_25
+    if "btts" in mkt:
+        return flow.prob_btts
+    return flow.recommended_prob
+
+
+def build_5x_verdict_slip(
+    approved_legs: list[AuditedLeg],
+    target_odds: Decimal = Decimal("5.00"),
+    min_acceptable_odds: Decimal = Decimal("4.50"),
+    max_acceptable_odds: Decimal = Decimal("6.50"),
+    min_leg_prob: float = 0.68,
+    min_leg_ev: float = 0.02,
+    max_legs: int = 5,
+) -> DailySlateVerdict:
+    """
+    Constructs a disciplined ~5.0x slip from +EV, uncorrelated legs.
+    Returns possible_today=False ('NOT POSSIBLE TODAY') if the slate cannot support >= 4.50x safely.
+    """
+    analyses: dict[str, MatchFlowAnalysis] = {}
+    scored_candidates: list[tuple[float, float, Decimal, AuditedLeg]] = []
+
+    for leg in approved_legs:
+        sel = leg.report.selection
+        leg_odds = _resolve_selection_odds(sel)
+        if leg_odds is None or leg_odds <= Decimal("1.12"):
+            continue
+        flow = analyze_match_flow(sel.fixture)
+        analyses[sel.fixture.fixture_id] = flow
+
+        p_model = _selection_model_prob(flow, sel)
+        ev = (p_model * float(leg_odds)) - 1.0
+
+        if p_model >= min_leg_prob and ev >= min_leg_ev:
+            scored_candidates.append((ev, p_model, leg_odds, leg))
+
+    if not scored_candidates:
+        return DailySlateVerdict(
+            possible_today=False,
+            headline="NOT POSSIBLE TODAY — Zero +EV High-Probability Legs",
+            reason=(
+                f"Inspected {len(approved_legs)} rule-approved leg(s), but none cleared both "
+                f">= {min_leg_prob:.0%} Dixon-Coles win probability and >= +{min_leg_ev:.0%} edge "
+                "against live Football.com odds."
+            ),
+            analyses=analyses,
+        )
+
+    scored_candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+
+    chosen: list[AuditedLeg] = []
+    used_leagues: set[str] = set()
+    kickoff_buckets: dict[int, int] = {}
+    running_odds = Decimal("1.00")
+    running_prob = 1.0
+
+    for ev, p_model, leg_odds, leg in scored_candidates:
+        if len(chosen) >= max_legs:
+            break
+        sel = leg.report.selection
+
+        if sel.fixture.league in used_leagues:
+            continue
+        hour_bucket = sel.fixture.kickoff.hour
+        if kickoff_buckets.get(hour_bucket, 0) >= 2:
+            continue
+
+        candidate_odds = (running_odds * leg_odds).quantize(Decimal("0.01"))
+        if candidate_odds > max_acceptable_odds and running_odds >= min_acceptable_odds:
+            continue
+
+        chosen.append(leg)
+        used_leagues.add(sel.fixture.league)
+        kickoff_buckets[hour_bucket] = kickoff_buckets.get(hour_bucket, 0) + 1
+        running_odds = candidate_odds
+        running_prob *= p_model
+
+        if running_odds >= target_odds and len(chosen) >= 3:
+            break
+
+    if running_odds < min_acceptable_odds:
+        return DailySlateVerdict(
+            possible_today=False,
+            headline=f"NOT POSSIBLE TODAY — Max Safe Odds Only Reached {running_odds}x (Target {target_odds}x)",
+            reason=(
+                f"Only {len(chosen)} uncorrelated +EV leg(s) survived today's slate, compounding to "
+                f"{running_odds}x (below the {min_acceptable_odds}x minimum floor). Refusing to pad "
+                "with negative-EV filler."
+            ),
+            selected_legs=chosen,
+            total_odds=running_odds,
+            combined_win_prob=round(running_prob, 4),
+            expected_value=round((running_prob * float(running_odds)) - 1.0, 4),
+            analyses=analyses,
+        )
+
+    slip_ev = round((running_prob * float(running_odds)) - 1.0, 4)
+    return DailySlateVerdict(
+        possible_today=True,
+        headline=f"SLIP CLEARED — {len(chosen)} Legs @ {running_odds}x (+{slip_ev:.1%} Slip EV)",
+        reason=(
+            f"All {len(chosen)} legs passed the 24-Rule Veto Engine, Dixon-Coles Match-Flow filter, "
+            f"and +EV threshold with {running_prob:.1%} combined model probability."
+        ),
+        selected_legs=chosen,
+        total_odds=running_odds,
+        combined_win_prob=round(running_prob, 4),
+        expected_value=slip_ev,
+        analyses=analyses,
+    )

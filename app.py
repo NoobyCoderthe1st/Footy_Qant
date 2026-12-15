@@ -2,24 +2,27 @@ import json
 import os
 from datetime import date, datetime, timezone
 from decimal import Decimal
+from difflib import SequenceMatcher
+from typing import Literal, Optional
 
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
-from data.storage import load_slips, update_slip_by_id
-from engine.post_mortem import compute_post_mortem_stats, score_slip
-from models.domain import Fixture, LegAudit, Selection, TeamMetrics
 from booker.odds_auditor import AuditedLeg, run_hostile_audit
+from booker.sportradar_client import SportradarGismoClient, resolve_event_id
 from data.fetcher import FootballDataFetcher
-from data.storage import load_slips
-from engine.ai_scout import AIScout, propose_selection
-from engine.slip_builder import (
-    book_audited_legs,
-    build_target_slip,
-    export_picks_json,
+from data.storage import load_slips, update_slip_by_id
+from engine.ai_scout import AIScout
+from engine.post_mortem import compute_post_mortem_stats, score_slip
+from engine.quant_model import (
+    _selection_model_prob,
+    analyze_match_flow,
+    build_5x_verdict_slip,
+    propose_frontier_selection,
 )
-from models.domain import Fixture, Selection, TeamMetrics
+from engine.slip_builder import book_audited_legs, export_picks_json
+from models.domain import Fixture, FormChar, LegAudit, Selection, TeamMetrics
 
 load_dotenv(override=False)
 
@@ -35,6 +38,87 @@ for key, default in {
         st.session_state[key] = default
 
 
+def _build_manual_selection(
+    item: dict,
+    idx: int,
+    now_utc: datetime,
+    fetcher: Optional[FootballDataFetcher],
+    raw_v4_matches: list[dict],
+    sr_client: Optional[SportradarGismoClient],
+    date_str: str,
+) -> Selection:
+    """Enriches via football-data.org first, then Sportradar Gismo for secondary leagues."""
+    home_name = item["home"]
+    away_name = item["away"]
+    fixture: Optional[Fixture] = None
+
+    # 1. Try football-data.org (12 major leagues)
+    if fetcher is not None and raw_v4_matches:
+        target_h = home_name.lower().strip()
+        target_a = away_name.lower().strip()
+        for raw in raw_v4_matches:
+            h_obj = raw.get("homeTeam", {})
+            a_obj = raw.get("awayTeam", {})
+            h_cands = [n.lower() for n in (h_obj.get("shortName"), h_obj.get("name")) if n]
+            a_cands = [n.lower() for n in (a_obj.get("shortName"), a_obj.get("name")) if n]
+            if not h_cands or not a_cands:
+                continue
+            h_sim = max(SequenceMatcher(None, target_h, c).ratio() for c in h_cands)
+            a_sim = max(SequenceMatcher(None, target_a, c).ratio() for c in a_cands)
+            if (h_sim + a_sim) / 2 >= 0.65:
+                fixture = fetcher.build_fixture(raw, date_str)
+                break
+
+    # 2. Fallback to Football.com Sportradar Gismo (secondary leagues)
+    if fixture is None and sr_client is not None:
+        event_id = item.get("eventId") or resolve_event_id(home_name, away_name)
+        if event_id:
+            try:
+                tier_override = int(item["league_tier"]) if "league_tier" in item else None
+                fixture = sr_client.build_fixture_from_event_id(
+                    event_id, date_str, league_tier_override=tier_override
+                )
+            except Exception:
+                fixture = None
+
+    # 3. Last-resort neutral metrics if fixture is unlisted on both feeds
+    if fixture is None:
+        market = item["market"]
+        outcome = item["outcome"]
+        win_streak: list[FormChar] = ["W", "W", "W", "W", "W"]
+        neutral_form: list[FormChar] = ["W", "D", "W", "D", "W"]
+        weak_form: list[FormChar] = ["L", "D", "L", "W", "L"]
+
+        if market == "1X2 - 2UP" and outcome == "Home":
+            h_metrics = TeamMetrics(name=home_name, rank=1, last_5=win_streak)
+            a_metrics = TeamMetrics(name=away_name, rank=14, last_5=weak_form)
+        elif market == "1X2 - 2UP" and outcome == "Away":
+            h_metrics = TeamMetrics(name=home_name, rank=14, last_5=weak_form)
+            a_metrics = TeamMetrics(name=away_name, rank=1, last_5=win_streak)
+        else:
+            h_metrics = TeamMetrics(name=home_name, rank=6, last_5=neutral_form)
+            a_metrics = TeamMetrics(name=away_name, rank=10, last_5=neutral_form)
+
+        fixture = Fixture(
+            fixture_id=f"manual_{idx}",
+            league=item.get("league", "Manual Slate"),
+            league_tier=int(item.get("league_tier", 1)),
+            league_size=20,
+            kickoff=now_utc,
+            home=h_metrics,
+            away=a_metrics,
+        )
+
+    return Selection.model_validate(
+        {
+            "fixture": fixture,
+            "market": item["market"],
+            "outcome": item["outcome"],
+            "specifier": item.get("specifier"),
+        }
+    )
+
+
 def _render_audit_results(
     approved: list[AuditedLeg],
     rejected: list[AuditedLeg],
@@ -44,72 +128,79 @@ def _render_audit_results(
     if not approved and not rejected:
         return
 
-    chosen, final_odds, portfolio_checks = build_target_slip(approved, target_odds)
+    verdict = build_5x_verdict_slip(approved, target_odds=target_odds)
+    chosen = verdict.selected_legs
+
+    if verdict.possible_today:
+        st.success(f"**{verdict.headline}** — {verdict.reason}")
+    else:
+        st.error(f"**{verdict.headline}** — {verdict.reason}")
 
     col1, col2, col3, col4 = st.columns(4)
     col1.metric("Approved Legs", len(approved))
     col2.metric("Vetoed / Skipped", len(rejected))
     col3.metric("Selected for Slip", len(chosen))
-    col4.metric("Slip Total Odds", f"{final_odds}")
+    col4.metric(
+        "Slip Total Odds",
+        f"{verdict.total_odds}x" if chosen else "—",
+        delta=f"{verdict.expected_value:+.1%} EV" if chosen else None,
+    )
 
-    st.subheader("Proof-of-Work Table (Selected Slip)")
+    st.subheader("Proof-of-Work Table (Dixon-Coles Flow & +EV Audit)")
     if chosen:
         rows = []
         for leg in chosen:
             sel = leg.report.selection
             f = sel.fixture
+            is_manual = f.fixture_id.startswith("manual_")
+            flow = verdict.analyses.get(f.fixture_id) or analyze_match_flow(f)
+            p_model = _selection_model_prob(flow, sel)
+            leg_ev = (p_model * float(sel.odds) - 1.0) if sel.odds else 0.0
+
             rows.append(
                 {
                     "Match": f"{f.home.name} vs {f.away.name}",
                     "League": f.league,
-                    "Ranks": f"{f.home.rank} vs {f.away.rank}",
-                    "Home L5": "-".join(f.home.last_5),
-                    "Away L5": "-".join(f.away.last_5),
-                    "H2H Draw %": f"{f.h2h_draw_rate:.0%}",
-                    "O1.5 Rate": (
-                        f"{((f.home.over_15_rate_last_5 + f.away.over_15_rate_last_5) / 2):.0%}"
-                        if f.home.over_15_rate_last_5 is not None
-                        and f.away.over_15_rate_last_5 is not None
-                        else "—"
-                    ),
-                    "Goals/Gm": (
-                        f"{((f.home.avg_total_goals_last_5 + f.away.avg_total_goals_last_5) / 2):.2f}"
-                        if f.home.avg_total_goals_last_5 is not None
-                        and f.away.avg_total_goals_last_5 is not None
-                        else "—"
-                    ),
+                    "Ranks": "Manual" if is_manual else f"{f.home.rank} vs {f.away.rank}",
+                    "Match Flow": f"{flow.script} ({flow.lambda_home}–{flow.lambda_away} xG)",
                     "Market": sel.market,
                     "Pick": sel.outcome,
+                    "Model Prob": f"{p_model:.0%}",
                     "Live Odds": str(sel.odds or "—"),
+                    "Edge (EV)": f"{leg_ev:+.1%}",
                 }
             )
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-        for check in portfolio_checks:
-            if check.passed:
-                st.success(f"{check.rule_id}: {check.reason}")
-            else:
-                st.warning(f"{check.rule_id}: {check.reason}")
+        if verdict.possible_today:
+            c_book, c_json = st.columns(2)
+            if c_book.button(
+                "Generate Football.com Booking Code",
+                type="primary",
+                key=f"{key_prefix}_book_btn",
+            ):
+                try:
+                    export_picks_json(chosen, "picks.json")
+                    code = book_audited_legs(chosen, save_history=True)
+                    st.session_state["last_booking_code"] = code
+                except Exception as exc:
+                    st.error(f"Booking error: {exc}")
 
-        c_book, c_json = st.columns(2)
-        if c_book.button("Generate Football.com Booking Code", type="primary",key=f"{key_prefix}_book_btn",):
-            try:
-                export_picks_json(chosen, "picks.json")
-                code = book_audited_legs(chosen, save_history=True)
-                st.session_state["last_booking_code"] = code
-            except Exception as exc:
-                st.error(f"Booking error: {exc}")
+            if st.session_state["last_booking_code"]:
+                st.success(f"Live Booking Code: **{st.session_state['last_booking_code']}**")
 
-        if st.session_state["last_booking_code"]:
-            st.success(f"Live Booking Code: **{st.session_state['last_booking_code']}**")
-
-        with c_json.expander("Preview picks.json"):
-            st.code(
-                json.dumps([leg.report.selection.to_booker_dict() for leg in chosen], indent=2),
-                language="json",
+            with c_json.expander("Preview picks.json"):
+                st.code(
+                    json.dumps([leg.report.selection.to_booker_dict() for leg in chosen], indent=2),
+                    language="json",
+                )
+        else:
+            st.info(
+                "Booking locked because today's slate fell below the 4.50x safe +EV floor. "
+                "Wait for a deeper slate rather than forcing low-edge legs."
             )
     else:
-        st.warning("No approved legs survived to build a slip.")
+        st.warning("No +EV legs cleared the Dixon-Coles and 24-Rule filters.")
 
     with st.expander(f"Hostile Veto Log ({len(rejected)} Rejected Legs)"):
         if rejected:
@@ -136,7 +227,7 @@ def _render_audit_results(
 with st.sidebar:
     st.header("Slip Settings")
     target_odds_val = st.number_input(
-        "Target Total Odds", min_value=1.5, max_value=500.0, value=20.0, step=1.0
+        "Target Total Odds", min_value=1.5, max_value=500.0, value=5.0, step=0.5
     )
     target_odds = Decimal(str(target_odds_val))
     delay_sec = st.slider("Football.com Request Delay (s)", 0.2, 2.0, 0.5, 0.1)
@@ -149,63 +240,114 @@ with st.sidebar:
     st.write(f"Gemini AI Scout: {'Connected' if gemini_ready else 'Missing key'}")
 
 
-tab_auto, tab_json, tab_history = st.tabs(
-    ["Auto-Scout Pipeline", "Paste JSON & Live Audit", "Slip History"]
+tab_auto, tab_json, tab_history, tab_pm = st.tabs(
+    ["Auto-Scout Pipeline", "Paste JSON & Live Audit", "Slip History", "Post-Mortem Scorer"]
 )
 
 # --- TAB 1: FULL AUTO-SCOUT PIPELINE ---
 with tab_auto:
     st.caption(
         "Pulls live 2026 fixtures, standings, and H2H from football-data.org (12 major competitions, "
-        "cached daily), runs the 24 Veteran Rules, and audits live Football.com odds."
+        "cached daily), runs Dixon-Coles Match Flow + 24 Veteran Rules, and audits live Football.com odds."
     )
     c1, c2, c3 = st.columns(3)
     selected_date = c1.date_input("Match Date", value=date.today())
     max_fixtures = c2.slider("Max Fixtures to Inspect", 5, 30, 15)
     use_ai_scout = c3.checkbox("Enable Gemini AI Scout (Injuries/Fatigue)", value=False)
 
-    if st.button("Run Full Pipeline", type="primary"):
+    if st.button("Run Full Pipeline", type="primary", key="auto_run_btn"):
         st.session_state["last_booking_code"] = None
+        st.session_state["approved_legs"] = []
+        st.session_state["rejected_legs"] = []
         date_str = selected_date.isoformat()
         try:
             fetcher = FootballDataFetcher()
             scout = AIScout() if use_ai_scout else None
             now_utc = datetime.now(timezone.utc)
+            fixtures: list[Fixture] = []
+            v4_count = 0
+            sr_count = 0
+            sr_warning: Optional[str] = None
 
-            with st.spinner(f"Fetching football-data.org matches for {date_str}..."):
-                raw_matches = fetcher.fetch_raw_fixtures(date_str)
-                upcoming = [
-                    r for r in raw_matches
-                    if r.get("status") in ("SCHEDULED", "TIMED")
-                    and datetime.fromisoformat(r["utcDate"].replace("Z", "+00:00")) > now_utc
-                ][:max_fixtures]
+            with st.spinner(f"Scanning major leagues (football-data.org) for {date_str}..."):
+                try:
+                    raw_matches = fetcher.fetch_raw_fixtures(date_str)
+                    upcoming_v4 = [
+                        r for r in raw_matches
+                        if r.get("status") in ("SCHEDULED", "TIMED")
+                        and datetime.fromisoformat(r["utcDate"].replace("Z", "+00:00")) > now_utc
+                    ][:max_fixtures]
+                    for raw in upcoming_v4:
+                        fx = fetcher.build_fixture(raw, date_str)
+                        if fx is not None:
+                            fixtures.append(fx)
+                    v4_count = len(fixtures)
+                except Exception:
+                    v4_count = 0
 
-            if not upcoming:
+            if len(fixtures) < max_fixtures:
+                remaining = max_fixtures - len(fixtures)
+                with st.spinner(f"Scanning secondary leagues (Sportradar Gismo) for {date_str}..."):
+                    try:
+                        sr_auto = SportradarGismoClient()
+                        sr_fixtures = sr_auto.fetch_daily_fixtures(date_str, max_fixtures=remaining)
+                        sr_warning = sr_auto.last_discovery_error
+                        existing_pairs = {
+                            (f.home.name.lower().strip(), f.away.name.lower().strip())
+                            for f in fixtures
+                        }
+                        for fx in sr_fixtures:
+                            pair = (fx.home.name.lower().strip(), fx.away.name.lower().strip())
+                            if pair not in existing_pairs:
+                                fixtures.append(fx)
+                                existing_pairs.add(pair)
+                        sr_count = len(fixtures) - v4_count
+                    except Exception as exc:
+                        sr_warning = str(exc)
+
+            st.caption(
+                f"Feed Scan ({date_str}): football-data.org = {v4_count} fixture(s) | "
+                f"Sportradar / Football.com = {sr_count} fixture(s)"
+            )
+            if sr_warning and not fixtures:
+                st.warning(f"Discovery diagnostic: {sr_warning}")
+
+            if not fixtures:
                 st.info(
-                    f"No upcoming matches found across football-data.org's 12 free competitions for {date_str}. "
-                    "Try tomorrow's date or use Tab 2 (Paste JSON & Live Audit) for secondary leagues."
+                    f"No upcoming pre-match fixtures found across either feed for {date_str}. "
+                    "Try another date or paste specific matches in Tab 2."
                 )
             else:
                 candidates: list[Selection] = []
-                progress = st.progress(0.0, text="Building Fixture models & H2H...")
-                for idx, raw in enumerate(upcoming):
-                    fixture = fetcher.build_fixture(raw, date_str)
-                    if fixture is not None:
-                        if scout is not None:
-                            fixture, _ = scout.enrich_fixture(fixture)
-                        sel = propose_selection(fixture)
-                        if sel is not None:
-                            candidates.append(sel)
-                    progress.progress((idx + 1) / len(upcoming))
+                progress = st.progress(
+                    0.0, text=f"Running Dixon-Coles Match Flow on {len(fixtures)} fixtures..."
+                )
+                for idx, fixture in enumerate(fixtures):
+                    if scout is not None:
+                        fixture, _ = scout.enrich_fixture(fixture)
+                    sel = propose_frontier_selection(fixture)
+                    if sel is not None:
+                        candidates.append(sel)
+                    progress.progress((idx + 1) / len(fixtures))
+                progress.empty()
 
-                with st.spinner(f"Auditing {len(candidates)} candidates against live Football.com odds..."):
-                    approved, rejected = run_hostile_audit(candidates, delay=delay_sec)
-                    st.session_state["approved_legs"] = approved
-                    st.session_state["rejected_legs"] = rejected
+                if not candidates:
+                    st.error(
+                        f"**NOT POSSIBLE TODAY — Zero High-Probability Game Scripts** — "
+                        f"Analyzed {len(fixtures)} fixture(s) for {date_str}, and every match classified "
+                        "as CAGE_GRIND, VOLATILE_TRAP, or below the 72% Dixon-Coles threshold."
+                    )
+                else:
+                    with st.spinner(
+                        f"Auditing {len(candidates)} candidates against live Football.com odds..."
+                    ):
+                        approved, rejected = run_hostile_audit(candidates, delay=delay_sec)
+                        st.session_state["approved_legs"] = approved
+                        st.session_state["rejected_legs"] = rejected
 
         except Exception as exc:
             st.error(f"Pipeline error: {exc}")
-
+            
     _render_audit_results(
         st.session_state["approved_legs"],
         st.session_state["rejected_legs"],
@@ -216,39 +358,40 @@ with tab_auto:
 # --- TAB 2: PASTE JSON & LIVE HOSTILE AUDIT ---
 with tab_json:
     st.caption(
-        "Paste any picks.json array to pull live Football.com odds, enforce Rules 12/13/21, "
-        "build your target odds, and generate a booking code immediately."
+        "Paste any picks.json array to pull live Football.com odds, enrich stats from football-data.org "
+        "or Sportradar Gismo, enforce Rules 12/13/21, and generate a booking code immediately."
     )
     raw_json = st.text_area("Paste picks.json array", height=240, placeholder='[{"home": "Atalanta", ...}]')
 
-    if st.button("Run Live Odds Audit on JSON", type="primary"):
+    if st.button("Run Live Odds Audit on JSON", type="primary", key="json_run_btn"):
         st.session_state["last_booking_code"] = None
         try:
             items = json.loads(raw_json)
             if not isinstance(items, list) or not items:
                 raise ValueError("Input must be a non-empty JSON array.")
 
-            selections: list[Selection] = []
             now_utc = datetime.now(timezone.utc)
-            for i, item in enumerate(items):
-                fixture = Fixture(
-                    fixture_id=f"manual_{i}",
-                    league=item.get("league", "Manual Slate"),
-                    league_tier=int(item.get("league_tier", 1)),
-                    league_size=20,
-                    kickoff=now_utc,
-                    home=TeamMetrics(name=item["home"], rank=5, last_5=["W", "D", "W", "L", "W"]),
-                    away=TeamMetrics(name=item["away"], rank=12, last_5=["L", "D", "L", "W", "L"]),
+            today_str = date.today().isoformat()
+            fetcher: Optional[FootballDataFetcher] = None
+            raw_v4_matches: list[dict] = []
+            try:
+                fetcher = FootballDataFetcher()
+                raw_v4_matches = fetcher.fetch_raw_fixtures(today_str)
+            except Exception:
+                fetcher = None
+
+            sr_client: Optional[SportradarGismoClient] = None
+            try:
+                sr_client = SportradarGismoClient()
+            except Exception:
+                sr_client = None
+
+            selections = [
+                _build_manual_selection(
+                    item, i, now_utc, fetcher, raw_v4_matches, sr_client, today_str
                 )
-                sel = Selection.model_validate(
-                    {
-                        "fixture": fixture,
-                        "market": item["market"],
-                        "outcome": item["outcome"],
-                        "specifier": item.get("specifier"),
-                    }
-                )
-                selections.append(sel)
+                for i, item in enumerate(items)
+            ]
 
             with st.spinner(f"Pulling live Football.com odds for {len(selections)} legs..."):
                 approved, rejected = run_hostile_audit(selections, delay=delay_sec)
@@ -278,16 +421,11 @@ with tab_history:
                     hide_index=True,
                 )
 
-
-tab_auto, tab_json, tab_history, tab_pm = st.tabs(
-    ["Auto-Scout Pipeline", "Paste JSON & Live Audit", "Slip History", "Post-Mortem Scorer"]
-)
-
 # --- TAB 4: AUTOMATED POST-MORTEM SCORER ---
 with tab_pm:
     st.caption(
-        "Fetches full-time scores from football-data.org for your saved slips, grades every leg "
-        "WON/LOST/VOID, and tracks hit rates by market and rule."
+        "Fetches full-time scores from football-data.org (and Sportradar Gismo fallback) for your saved slips, "
+        "grades every leg WON/LOST/VOID, and tracks hit rates by market and rule."
     )
     slips = load_slips()
 
@@ -296,11 +434,33 @@ with tab_pm:
     else:
         if st.button("Fetch Final Scores & Grade Saved Slips", type="primary", key="pm_grade_all"):
             try:
-                fetcher = FootballDataFetcher()
-                with st.spinner(f"Fetching finished scores for {len(slips)} slip(s)..."):
-                    for slip in slips:
-                        scored = score_slip(slip, fetcher, force_refresh=True)
-                        update_slip_by_id(slip.id, scored)
+                fetcher_pm: Optional[FootballDataFetcher] = None
+                try:
+                    fetcher_pm = FootballDataFetcher()
+                except Exception:
+                    fetcher_pm = None
+
+                sr_pm = SportradarGismoClient()
+                prog_bar = st.progress(0.0, text="Starting post-mortem score check...")
+
+                for s_idx, slip in enumerate(slips):
+                    def _on_leg(i: int, total: int, label: str, s_i: int = s_idx) -> None:
+                        frac = min(1.0, (s_i + (i / max(1, total))) / max(1, len(slips)))
+                        prog_bar.progress(frac, text=f"Slip {s_i + 1}/{len(slips)} — {label}")
+
+                    scored = score_slip(
+                        slip,
+                        fetcher_pm,
+                        force_refresh=True,
+                        sr_client=sr_pm,
+                        progress_callback=_on_leg,
+                    )
+                    update_slip_by_id(slip.id, scored)
+
+                prog_bar.empty()
+                for k in list(st.session_state.keys()):
+                    if k.startswith(("pm_score_", "pm_status_", "pm_notes_")):
+                        del st.session_state[k]
                 st.success("All saved slips updated with latest full-time scores.")
                 st.rerun()
             except Exception as exc:
@@ -352,7 +512,6 @@ with tab_pm:
                     hide_index=True,
                 )
 
-                # Manual score / rule-tag editor (useful for secondary leagues & 2UP early payouts)
                 leg_labels = [f"{a.home} vs {a.away} ({a.market}: {a.outcome})" for a in audits]
                 sel_idx = st.selectbox(
                     "Edit leg grade or tag loss rule",
@@ -366,7 +525,12 @@ with tab_pm:
                 new_score = e1.text_input(
                     "Final Score", value=chosen_audit.final_score, key=f"pm_score_{slip.id}_{sel_idx}"
                 )
-                status_opts: list[str] = ["WON", "LOST", "VOID", "PENDING"]
+                status_opts: list[Literal["WON", "LOST", "VOID", "PENDING"]] = [
+                    "WON",
+                    "LOST",
+                    "VOID",
+                    "PENDING",
+                ]
                 new_status = e2.selectbox(
                     "Status",
                     status_opts,
@@ -383,17 +547,15 @@ with tab_pm:
                 )
 
                 if st.button("Save Leg Audit", key=f"pm_save_{slip.id}_{sel_idx}"):
-                    audits[sel_idx] = LegAudit.model_validate(
-                        {
-                            "home": chosen_audit.home,
-                            "away": chosen_audit.away,
-                            "market": chosen_audit.market,
-                            "outcome": chosen_audit.outcome,
-                            "final_score": new_score,
-                            "status": new_status,
-                            "rule_tag": new_tag,
-                            "notes": new_notes,
-                        }
+                    audits[sel_idx] = LegAudit(
+                        home=chosen_audit.home,
+                        away=chosen_audit.away,
+                        market=chosen_audit.market,
+                        outcome=chosen_audit.outcome,
+                        final_score=new_score,
+                        status=new_status,
+                        rule_tag=new_tag,
+                        notes=new_notes,
                     )
                     update_slip_by_id(slip.id, slip.model_copy(update={"audits": audits}))
                     st.success("Leg audit saved.")

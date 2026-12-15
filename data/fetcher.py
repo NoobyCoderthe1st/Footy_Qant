@@ -83,20 +83,33 @@ class FootballDataFetcher:
         retries: int = 2,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        if not force_refresh:
-            cached = get_cached(date_str, cache_key)
-            if cached is not None:
-                return cached
+        cached = get_cached(date_str, cache_key)
+        if not force_refresh and cached is not None:
+            return cached
 
+        last_net_err: Optional[Exception] = None
         for attempt in range(retries + 1):
             self._wait_if_throttled()
 
-            resp = requests.get(
-                f"{BASE_URL}/{endpoint}",
-                headers=self.headers,
-                params=params or {},
-                timeout=15,
-            )
+            try:
+                resp = requests.get(
+                    f"{BASE_URL}/{endpoint}",
+                    headers=self.headers,
+                    params=params or {},
+                    timeout=15,
+                )
+            except requests.exceptions.RequestException as exc:
+                last_net_err = exc
+                if attempt < retries:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                if cached is not None:
+                    return cached
+                raise RuntimeError(
+                    f"Network/DNS error reaching api.football-data.org ({exc}). "
+                    "Check your internet connection and retry."
+                ) from exc
+
             self._record_rate_headers(resp.headers)
 
             if resp.status_code == 429 and attempt < retries:
@@ -107,7 +120,7 @@ class FootballDataFetcher:
                 continue
 
             if resp.status_code == 403:
-                return {}  # Competition outside current subscription tier
+                return {}
 
             if resp.status_code == 400:
                 raise RuntimeError(
@@ -120,7 +133,8 @@ class FootballDataFetcher:
             set_cached(date_str, cache_key, payload)
             return payload
 
-        raise RuntimeError(f"Rate-limited by football-data.org on /{endpoint}.")
+        raise RuntimeError(f"Request failed for /{endpoint}: {last_net_err}")
+
 
     def fetch_raw_fixtures(self, date_str: str) -> list[dict[str, Any]]:
         """Fetches upcoming SCHEDULED/TIMED matches for YYYY-MM-DD."""
