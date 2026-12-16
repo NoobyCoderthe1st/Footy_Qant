@@ -141,17 +141,12 @@ def _build_manual_selection(
             away=a_metrics,
         )
 
-    # 4. Deterministic FotMob availability + optional AIScout synthesis with telemetry
+    # 4. Deterministic FotMob/Sportradar availability + optional AIScout synthesis with telemetry
     fm_status = "Skipped"
     if avail_client is not None:
         try:
             fixture = avail_client.enrich_fixture_availability(fixture, date_str)
-            total_fm = len(fixture.home.absences) + len(fixture.away.absences)
-            fm_status = (
-                f"{total_fm} out ({fixture.home.lineup_status}/{fixture.away.lineup_status})"
-                if total_fm or fixture.home.lineup_status != "UNCONFIRMED"
-                else "0 listed"
-            )
+            fm_status = avail_client.last_status
         except Exception as exc:
             fm_status = f"Error: {exc}"
 
@@ -308,7 +303,7 @@ def _render_audit_results(
                 log_entry = avail_logs.get(fx.fixture_id, {})
                 st.markdown(
                     f"**{fx.home.name} vs {fx.away.name}** — "
-                    f"FotMob: `{log_entry.get('fotmob', 'N/A')}` | "
+                    f"Feed: `{log_entry.get('fotmob', 'N/A')}` | "
                     f"AI Scout: `{log_entry.get('ai_scout', 'N/A')}`  \n"
                     f"Model Rationale: *{flow.script_rationale}*"
                 )
@@ -432,7 +427,7 @@ tab_auto, tab_json, tab_history, tab_pm = st.tabs(
 with tab_auto:
     st.caption(
         "Pulls live 2026 fixtures, standings, and H2H from football-data.org (12 major competitions, "
-        "cached daily), enriches FotMob injuries/lineups, runs Dixon-Coles Match Flow + 24 Veteran Rules, "
+        "cached daily), enriches FotMob/Sportradar injuries & lineups, runs Dixon-Coles Match Flow + 24 Veteran Rules, "
         "and audits live Football.com odds."
     )
     c1, c2, c3 = st.columns(3)
@@ -510,39 +505,40 @@ with tab_auto:
                 avail_logs: dict[str, dict[str, str]] = {}
                 progress = st.progress(
                     0.0,
-                    text=f"Enriching FotMob availability & running Dixon-Coles on {len(fixtures)} fixtures...",
+                    text=f"Enriching availability & screening {len(fixtures)} fixtures...",
                 )
                 for idx, fixture in enumerate(fixtures):
-                    fm_status = "0 listed"
                     try:
                         fixture = avail_client.enrich_fixture_availability(fixture, date_str)
-                        total_fm = len(fixture.home.absences) + len(fixture.away.absences)
-                        fm_status = (
-                            f"{total_fm} out ({fixture.home.lineup_status}/{fixture.away.lineup_status})"
-                            if total_fm or fixture.home.lineup_status != "UNCONFIRMED"
-                            else "0 listed"
-                        )
+                        fm_status = avail_client.last_status
                     except Exception as exc:
                         fm_status = f"Error: {exc}"
 
-                    ai_status = "Disabled"
-                    if scout is not None:
-                        try:
-                            fixture, ai_summary = scout.enrich_fixture(fixture)
-                            ai_status = ai_summary
-                        except Exception as exc:
-                            ai_status = f"Error: {exc}"
+                    sel = propose_frontier_selection(fixture)
+                    ai_status = "Skipped (non-candidate)"
+                    if sel is not None:
+                        if scout is not None:
+                            try:
+                                fixture, ai_summary = scout.enrich_fixture(fixture)
+                                ai_status = ai_summary
+                            except Exception as exc:
+                                ai_status = f"Error: {exc}"
+                            sel = propose_frontier_selection(fixture)
+                        else:
+                            ai_status = "Disabled"
+
+                        if sel is not None:
+                            candidates.append(sel)
 
                     avail_logs[fixture.fixture_id] = {
                         "match": f"{fixture.home.name} vs {fixture.away.name}",
                         "fotmob": fm_status,
                         "ai_scout": ai_status,
                     }
-
-                    sel = propose_frontier_selection(fixture)
-                    if sel is not None:
-                        candidates.append(sel)
-                    progress.progress((idx + 1) / len(fixtures))
+                    progress.progress(
+                        (idx + 1) / len(fixtures),
+                        text=f"Screened {idx + 1}/{len(fixtures)}: {fixture.home.name} vs {fixture.away.name}",
+                    )
                 progress.empty()
                 st.session_state["availability_logs"] = avail_logs
 
@@ -574,7 +570,7 @@ with tab_auto:
 with tab_json:
     st.caption(
         "Paste any picks.json array to pull live Football.com odds, enrich stats from football-data.org "
-        "or Sportradar Gismo, check FotMob availability, enforce Rules 12/13/21, and generate a booking code."
+        "or Sportradar Gismo, check FotMob/Sportradar availability, enforce Rules 12/13/21, and generate a booking code."
     )
     raw_json = st.text_area(
         "Paste picks.json array", height=240, placeholder='[{"home": "Atalanta", ...}]'

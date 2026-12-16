@@ -6,7 +6,7 @@ from typing import Annotated, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, SkipValidation
 
 from booker.odds_auditor import AuditedLeg
-from models.domain import Fixture, Selection
+from models.domain import Fixture, Selection, TeamMetrics
 
 GameScript = Literal[
     "HOME_SIEGE",
@@ -19,6 +19,22 @@ GameScript = Literal[
 LEAGUE_AVG_HOME_GOALS = 1.48
 LEAGUE_AVG_AWAY_GOALS = 1.16
 DIXON_COLES_RHO = -0.11
+
+YOUTH_RESERVE_TOKENS = (
+    "u23",
+    "u21",
+    "u19",
+    "youth",
+    "next gen",
+    "reserve",
+    "reserves",
+    "jong ",
+    " nxt",
+    " ii",
+)
+
+POS_DEF_WEIGHT = {"GK": 0.14, "DEF": 0.10, "MID": 0.04, "FWD": 0.01}
+STATUS_PROB_OUT = {"OUT": 1.0, "SUSPENDED": 1.0, "DOUBTFUL": 0.45}
 
 
 class MatchFlowAnalysis(BaseModel):
@@ -53,7 +69,7 @@ class DailySlateVerdict(BaseModel):
     possible_today: bool
     headline: str
     reason: str
-    selected_legs: list[AuditedLeg] = Field(default_factory=list)
+    selected_legs: list[Annotated[AuditedLeg, SkipValidation]] = Field(default_factory=list)
     total_odds: Decimal = Decimal("1.00")
     combined_win_prob: float = 0.0
     expected_value: float = 0.0
@@ -87,19 +103,6 @@ def _form_momentum_multiplier(last_5: Sequence[str]) -> float:
     ratio = earned / max(0.1, max_pts)
     return 0.86 + (0.28 * ratio)
 
-YOUTH_RESERVE_TOKENS = (
-    "u23",
-    "u21",
-    "u19",
-    "youth",
-    "next gen",
-    "reserve",
-    "reserves",
-    "jong ",
-    " nxt",
-    " ii",
-)
-
 
 def _is_youth_or_reserve_fixture(fixture: Fixture) -> bool:
     """Detects U23/reserve squads where senior first-team drop-downs create lineup swings."""
@@ -130,70 +133,100 @@ def _has_flag(obj: object, attr_names: tuple[str, ...]) -> bool:
     return False
 
 
-def _availability_adjustments(fixture: Fixture) -> tuple[float, float, list[str]]:
+def _team_availability_shocks(
+    team: TeamMetrics,
+    fixture: Fixture,
+    side: Literal["home", "away"],
+) -> tuple[float, float, list[str]]:
     """
-    Translates AIScout injury, fatigue, and rotation flags on Fixture / TeamMetrics
-    into deterministic attack/defense multipliers.
+    Computes directional multipliers (own_attack_mult, opponent_attack_mult, notes):
+    - Missing FWD/MID creators reduce own_attack_mult (< 1.0).
+    - Missing GK/DEF starters inflate opponent_attack_mult (> 1.0).
+    - Falls back to legacy counts when structured PlayerAbsence records are absent.
     """
-    h = fixture.home
-    a = fixture.away
-    h_mult = 1.0
-    a_mult = 1.0
+    own_att = 1.0
+    opp_att = 1.0
     notes: list[str] = []
+    label = "Home" if side == "home" else "Away"
 
-    h_missing = min(
-        3,
-        _extract_issue_count(fixture, ("home_missing_key_players", "home_injuries", "home_absences"))
-        + _extract_issue_count(h, ("missing_key_players", "injuries", "absences")),
+    if team.absences:
+        for p in team.absences:
+            p_out = STATUS_PROB_OUT.get(p.status, 1.0)
+            net_loss = 1.0 - p.replacement_quality
+
+            if p.position in ("FWD", "MID") and p.goal_involvement_share > 0:
+                att_shock = p_out * p.goal_involvement_share * net_loss
+                own_att *= max(0.75, 1.0 - att_shock)
+                if att_shock >= 0.035:
+                    notes.append(f"{label} {p.name} ({p.status}, -{att_shock:.0%} att)")
+
+            def_base = POS_DEF_WEIGHT.get(p.position, 0.04)
+            if p.minutes_share >= 0.35 and def_base >= 0.07:
+                def_shock = p_out * def_base * (p.minutes_share**1.5) * net_loss * 1.6
+                opp_att *= min(1.30, 1.0 + def_shock)
+                if def_shock >= 0.025:
+                    notes.append(f"{label} {p.name} ({p.status}, +{def_shock:.0%} opp xG)")
+    else:
+        legacy_missing = min(
+            3,
+            _extract_issue_count(
+                fixture, (f"{side}_missing_key_players", f"{side}_injuries", f"{side}_absences")
+            )
+            + team.attacking_injuries,
+        )
+        if legacy_missing > 0:
+            own_att *= 0.94**legacy_missing
+            notes.append(f"{label} -{legacy_missing} key att")
+        if team.missing_key_spine:
+            opp_att *= 1.09
+            notes.append(f"{label} missing spine (+9% opp xG)")
+
+    side_rest = (
+        team.rest_days if team.rest_days is not None else getattr(fixture, f"{side}_rest_days", None)
     )
-    a_missing = min(
-        3,
-        _extract_issue_count(fixture, ("away_missing_key_players", "away_injuries", "away_absences"))
-        + _extract_issue_count(a, ("missing_key_players", "injuries", "absences")),
+    is_fatigued = (
+        _has_flag(fixture, (f"{side}_fatigue", f"{side}_congestion"))
+        or (isinstance(side_rest, int) and 0 <= side_rest < 3)
+        or (
+            side == "home"
+            and fixture.scout.favorite_played_away_europe_72h
+            and fixture.home.rank < fixture.away.rank
+        )
+        or (
+            side == "away"
+            and fixture.scout.favorite_played_away_europe_72h
+            and fixture.away.rank < fixture.home.rank
+        )
     )
+    if is_fatigued:
+        own_att *= 0.93
+        opp_att *= 1.05
+        notes.append(f"{label} short rest/fatigue")
 
-    if h_missing > 0:
-        h_mult *= 0.94**h_missing
-        a_mult *= 1.0 + (0.04 * h_missing)
-        notes.append(f"Home -{h_missing} key player(s)")
-    if a_missing > 0:
-        a_mult *= 0.94**a_missing
-        h_mult *= 1.0 + (0.04 * a_missing)
-        notes.append(f"Away -{a_missing} key player(s)")
+    is_rotated = (
+        team.rotation_risk
+        or (team.confirmed_starters_count is not None and team.confirmed_starters_count <= 7)
+        or _has_flag(fixture, (f"{side}_rotation_risk",))
+    )
+    if is_rotated:
+        own_att *= 0.90
+        opp_att *= 1.07
+        if team.confirmed_starters_count is not None and team.confirmed_starters_count <= 7:
+            notes.append(f"{label} rotation ({team.confirmed_starters_count}/11 starters)")
+        else:
+            notes.append(f"{label} rotation risk")
 
-    h_rest = getattr(fixture, "home_rest_days", None)
-    a_rest = getattr(fixture, "away_rest_days", None)
-    h_fatigued = _has_flag(fixture, ("home_fatigue", "home_congestion")) or _has_flag(
-        h, ("fatigue_flag", "is_fatigued")
-    ) or (isinstance(h_rest, int) and 0 <= h_rest < 3)
-    a_fatigued = _has_flag(fixture, ("away_fatigue", "away_congestion")) or _has_flag(
-        a, ("fatigue_flag", "is_fatigued")
-    ) or (isinstance(a_rest, int) and 0 <= a_rest < 3)
+    return max(0.70, own_att), min(1.35, opp_att), notes
 
-    if h_fatigued:
-        h_mult *= 0.93
-        a_mult *= 1.05
-        notes.append("Home short rest/fatigue")
-    if a_fatigued:
-        a_mult *= 0.93
-        h_mult *= 1.05
-        notes.append("Away short rest/fatigue")
 
-    h_rot = _has_flag(fixture, ("home_rotation_risk",)) or _has_flag(h, ("rotation_risk",))
-    a_rot = _has_flag(fixture, ("away_rotation_risk",)) or _has_flag(a, ("rotation_risk",))
-    if h_rot:
-        h_mult *= 0.92
-        a_mult *= 1.06
-        notes.append("Home heavy rotation")
-    if a_rot:
-        a_mult *= 0.92
-        h_mult *= 1.06
-        notes.append("Away heavy rotation")
+def _availability_adjustments(fixture: Fixture) -> tuple[float, float, float, float, list[str]]:
+    h_own_att, h_opp_att, h_notes = _team_availability_shocks(fixture.home, fixture, "home")
+    a_own_att, a_opp_att, a_notes = _team_availability_shocks(fixture.away, fixture, "away")
+    return h_own_att, h_opp_att, a_own_att, a_opp_att, h_notes + a_notes
 
-    return max(0.72, h_mult), max(0.72, a_mult), notes
 
 def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
-    """Combines venue-split rates, L5 goal volume, form momentum, and AIScout availability."""
+    """Combines venue-split rates, L5 goal volume, form momentum, and directional availability."""
     h = fixture.home
     a = fixture.away
 
@@ -216,10 +249,10 @@ def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
     h_mom = _form_momentum_multiplier(h.last_5)
     a_mom = _form_momentum_multiplier(a.last_5)
     rank_edge = (a.rank - h.rank) / max(10, fixture.league_size)
-    h_avail_mult, a_avail_mult, _ = _availability_adjustments(fixture)
+    h_own_att, h_opp_att, a_own_att, a_opp_att, _ = _availability_adjustments(fixture)
 
-    lam_h = raw_lam_h * h_mom * (1.0 + 0.14 * rank_edge) * h_avail_mult
-    lam_a = raw_lam_a * a_mom * (1.0 - 0.14 * rank_edge) * a_avail_mult
+    lam_h = raw_lam_h * h_mom * (1.0 + 0.14 * rank_edge) * h_own_att * a_opp_att
+    lam_a = raw_lam_a * a_mom * (1.0 - 0.14 * rank_edge) * a_own_att * h_opp_att
 
     # Regress U23/reserve matchups 12% toward parity to reflect unpredictable senior drop-downs
     if _is_youth_or_reserve_fixture(fixture):
@@ -280,7 +313,7 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
     h2h_draw_heavy = fixture.h2h_played >= 3 and fixture.h2h_draw_rate >= 0.45
     rank_gap = fixture.away.rank - fixture.home.rank
     is_youth_reserve = _is_youth_or_reserve_fixture(fixture)
-    _, _, avail_notes = _availability_adjustments(fixture)
+    _, _, _, _, avail_notes = _availability_adjustments(fixture)
 
     script: GameScript = "CAGE_GRIND"
     rationale: str = ""
@@ -347,7 +380,12 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
         else:
             rationale = f"Asymmetric high goal volume ({exp_total} Est. xG); Over 1.5 projects at {p_o15:.0%}."
             rec_market, rec_outcome, rec_spec, rec_prob = "Over/Under", "Over 1.5", "total=1.5", p_o15
-    
+    else:
+        script = "CAGE_GRIND"
+        rationale = (
+            f"Balanced matchup ({lam_h} vs {lam_a} Est. xG) with no dominant edge across 1X2, DC, or O1.5."
+        )
+
     if is_youth_reserve:
         rationale += " [Youth/Reserve Volatility — capped at DC/O1.5]"
     if avail_notes:
