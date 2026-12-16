@@ -1,7 +1,8 @@
 import math
-
+from collections.abc import Sequence
 from decimal import Decimal
-from typing import Annotated, Literal, Optionalfrom collections.abc import Sequence
+from typing import Annotated, Literal, Optional
+
 from pydantic import BaseModel, ConfigDict, Field, SkipValidation
 
 from booker.odds_auditor import AuditedLeg
@@ -48,7 +49,7 @@ class MatchFlowAnalysis(BaseModel):
 
 class DailySlateVerdict(BaseModel):
     model_config = ConfigDict(arbitrary_types_allowed=True)
-    
+
     possible_today: bool
     headline: str
     reason: str
