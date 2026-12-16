@@ -128,6 +128,12 @@ def _render_audit_results(
     if not approved and not rejected:
         return
 
+    if not approved and not rejected:
+        return
+
+    if st.session_state.get("last_booking_code"):
+        st.success(f"Active Football.com Booking Code: **{st.session_state['last_booking_code']}**")
+        
     verdict = build_5x_verdict_slip(approved, target_odds=target_odds)
     chosen = verdict.selected_legs
 
