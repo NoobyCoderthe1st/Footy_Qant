@@ -1,11 +1,11 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Literal, Optional
+from typing import Literal, Optional, TypeAlias
 
 from pydantic import BaseModel, Field, computed_field, model_validator
 
-MarketType = Literal["1X2 - 2UP", "Double Chance", "Over/Under"]
-OutcomeType = Literal[
+MarketType: TypeAlias = Literal["1X2 - 2UP", "Double Chance", "Over/Under"]
+OutcomeType: TypeAlias = Literal[
     "Home",
     "Away",
     "Home or Draw",
@@ -15,7 +15,23 @@ OutcomeType = Literal[
     "Over 2.5",
     "Under 2.5",
 ]
-FormChar = Literal["W", "D", "L"]
+FormChar: TypeAlias = Literal["W", "D", "L"]
+PlayerPosition: TypeAlias = Literal["GK", "DEF", "MID", "FWD"]
+AbsenceStatus: TypeAlias = Literal["OUT", "SUSPENDED", "DOUBTFUL"]
+LineupStatus: TypeAlias = Literal["UNCONFIRMED", "PREDICTED", "CONFIRMED"]
+
+
+class PlayerAbsence(BaseModel):
+    """Structured pre-match player absence weighted by role, output share, and deputy quality."""
+
+    name: str = Field(min_length=1)
+    position: PlayerPosition = "MID"
+    status: AbsenceStatus = "OUT"
+    reason: Optional[str] = None
+    minutes_share: float = Field(default=0.70, ge=0.0, le=1.0)
+    goal_involvement_share: float = Field(default=0.0, ge=0.0, le=1.0)
+    player_rating: Optional[float] = Field(default=None, ge=0.0, le=10.0)
+    replacement_quality: float = Field(default=0.55, ge=0.0, le=1.0)
 
 
 class TeamMetrics(BaseModel):
@@ -33,15 +49,51 @@ class TeamMetrics(BaseModel):
     avg_possession_pct: float = Field(ge=0.0, le=100.0, default=50.0)
     dropped_pts_vs_low_blocks_last_3: int = Field(ge=0, le=3, default=0)
     is_pragmatic_low_block: bool = False
+
+    # Legacy aggregate counters (kept in sync with structured absences)
     attacking_injuries: int = Field(ge=0, default=0)
     missing_key_spine: bool = False  # Starting GK, primary CB, or sole #6
+
+    # Venue-split rates
     home_attack_rate: Optional[float] = None
     home_concede_rate: Optional[float] = None
     away_attack_rate: Optional[float] = None
     away_concede_rate: Optional[float] = None
 
+    # Frontier availability & lineup continuity telemetry
+    absences: list[PlayerAbsence] = Field(default_factory=list)
+    lineup_status: LineupStatus = "UNCONFIRMED"
+    confirmed_starters_count: Optional[int] = Field(default=None, ge=0, le=11)
+    rest_days: Optional[int] = Field(default=None, ge=0)
+    rotation_risk: bool = False
+
+    @model_validator(mode="after")
+    def sync_availability_aggregates(self) -> "TeamMetrics":
+        if self.absences:
+            definite = [p for p in self.absences if p.status in ("OUT", "SUSPENDED")]
+            att_out = sum(
+                1
+                for p in definite
+                if p.position in ("FWD", "MID") and p.goal_involvement_share >= 0.10
+            )
+            if self.attacking_injuries == 0 and att_out > 0:
+                self.attacking_injuries = att_out
+
+            spine_out = any(
+                p.position in ("GK", "DEF") and p.minutes_share >= 0.50 for p in definite
+            )
+            if spine_out:
+                self.missing_key_spine = True
+
+        if self.confirmed_starters_count is not None and self.confirmed_starters_count <= 7:
+            self.rotation_risk = True
+
+        return self
+
+
 class ScoutFlags(BaseModel):
     """Qualitative signals populated by engine/ai_scout.py."""
+
     is_local_derby: bool = False
     favorite_played_away_europe_72h: bool = False
     favorite_has_big_match_within_3d: bool = False
@@ -62,6 +114,7 @@ class Fixture(BaseModel):
     league_tier: int = Field(ge=1, le=4)
     league_size: int = Field(ge=8, le=24, default=20)
     kickoff: datetime
+    is_derby: bool = False
 
     home: TeamMetrics
     away: TeamMetrics
@@ -86,9 +139,8 @@ class Fixture(BaseModel):
     def is_relegation_six_pointer(self) -> bool:
         cutoff = self.league_size - 3
         return self.home.rank >= cutoff and self.away.rank >= cutoff
-    is_derby: bool = False
 
-    
+
 class Selection(BaseModel):
     fixture: Fixture
     market: MarketType
@@ -158,19 +210,13 @@ class Pick(BaseModel):
         if "Over/Under" in self.market and not self.specifier:
             raise ValueError(f"Market '{self.market}' requires a specifier (e.g. 'total=1.5').")
         return self
+
+
 class Rule(BaseModel):
     id: str
     description: str = Field(min_length=5)
     active: bool = True
     source: Literal["manual", "post_mortem"] = "manual"
-
-
-class Slip(BaseModel):
-    id: str
-    created_at: str
-    picks: list[Pick] = Field(min_length=1)
-    booking_code: Optional[str] = None
-    audits: list[LegAudit] = Field(default_factory=list)
 
 
 class LegAudit(BaseModel):
@@ -182,3 +228,11 @@ class LegAudit(BaseModel):
     status: Literal["WON", "LOST", "VOID", "PENDING"] = "PENDING"
     rule_tag: str = ""
     notes: str = ""
+
+
+class Slip(BaseModel):
+    id: str
+    created_at: str
+    picks: list[Pick] = Field(min_length=1)
+    booking_code: Optional[str] = None
+    audits: list[LegAudit] = Field(default_factory=list)

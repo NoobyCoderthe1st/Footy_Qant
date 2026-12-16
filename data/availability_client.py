@@ -29,6 +29,14 @@ _NOISE_TOKENS = re.compile(
 )
 
 
+def _as_dict(val: Any) -> dict[str, Any]:
+    return val if isinstance(val, dict) else {}
+
+
+def _as_list(val: Any) -> list[Any]:
+    return val if isinstance(val, list) else []
+
+
 def _clean_team_name(name: str) -> str:
     deaccented = "".join(
         ch for ch in unicodedata.normalize("NFKD", name) if not unicodedata.combining(ch)
@@ -48,7 +56,6 @@ def _team_similarity(a: str, b: str) -> float:
 
     toks_a = a.split()
     toks_b = b.split()
-    # Handle initial-abbreviated prefixes like "g osaka" <-> "gamba osaka"
     if len(toks_a) >= 2 and len(toks_b) >= 2 and toks_a[-1] == toks_b[-1]:
         if toks_a[0][0] == toks_b[0][0] and (len(toks_a[0]) == 1 or len(toks_b[0]) == 1):
             return 0.92
@@ -116,54 +123,53 @@ class AvailabilityClient:
                 self.last_error = f"ESPN scoreboard HTTP {resp.status_code}"
                 self._espn_slate_cache[date_str] = []
                 return []
-            payload: dict[str, Any] = resp.json()
+            payload = _as_dict(resp.json())
         except Exception as exc:
             self.last_error = f"ESPN scoreboard error: {exc}"
             self._espn_slate_cache[date_str] = []
             return []
 
         index: list[dict[str, str]] = []
-        events = payload.get("events")
-        if isinstance(events, list):
-            for ev in events:
-                if not isinstance(ev, dict):
-                    continue
-                ev_id = str(ev.get("id") or "").strip()
-                comps = ev.get("competitions")
-                if not ev_id or not isinstance(comps, list) or not comps:
-                    continue
-                comp0 = comps[0] if isinstance(comps[0], dict) else {}
-                competitors = comp0.get("competitors")
-                if not isinstance(competitors, list) or len(competitors) < 2:
-                    continue
+        for ev in _as_list(payload.get("events")):
+            ev_dict = _as_dict(ev)
+            ev_id = str(ev_dict.get("id") or "").strip()
+            comps = _as_list(ev_dict.get("competitions"))
+            if not ev_id or not comps:
+                continue
+            comp0 = _as_dict(comps[0])
+            competitors = _as_list(comp0.get("competitors"))
+            if len(competitors) < 2:
+                continue
 
-                home_name = away_name = home_id = away_id = ""
-                for c in competitors:
-                    if not isinstance(c, dict):
-                        continue
-                    t_obj = c.get("team") if isinstance(c.get("team"), dict) else {}
-                    t_name = str(
-                        t_obj.get("displayName") or t_obj.get("shortDisplayName") or t_obj.get("name") or ""
-                    ).strip()
-                    t_id = str(t_obj.get("id") or "").strip()
-                    if c.get("homeAway") == "home":
-                        home_name, home_id = t_name, t_id
-                    elif c.get("homeAway") == "away":
-                        away_name, away_id = t_name, t_id
+            home_name = away_name = home_id = away_id = ""
+            for c in competitors:
+                c_dict = _as_dict(c)
+                t_obj = _as_dict(c_dict.get("team"))
+                t_name = str(
+                    t_obj.get("displayName")
+                    or t_obj.get("shortDisplayName")
+                    or t_obj.get("name")
+                    or ""
+                ).strip()
+                t_id = str(t_obj.get("id") or "").strip()
+                if c_dict.get("homeAway") == "home":
+                    home_name, home_id = t_name, t_id
+                elif c_dict.get("homeAway") == "away":
+                    away_name, away_id = t_name, t_id
 
-                lg_obj = ev.get("league") if isinstance(ev.get("league"), dict) else {}
-                lg_slug = str(lg_obj.get("slug") or "all").strip()
-                if home_name and away_name:
-                    index.append(
-                        {
-                            "event_id": ev_id,
-                            "home": home_name,
-                            "away": away_name,
-                            "home_id": home_id,
-                            "away_id": away_id,
-                            "league_slug": lg_slug,
-                        }
-                    )
+            lg_obj = _as_dict(ev_dict.get("league"))
+            lg_slug = str(lg_obj.get("slug") or "all").strip()
+            if home_name and away_name:
+                index.append(
+                    {
+                        "event_id": ev_id,
+                        "home": home_name,
+                        "away": away_name,
+                        "home_id": home_id,
+                        "away_id": away_id,
+                        "league_slug": lg_slug,
+                    }
+                )
 
         if index:
             set_cached(date_str, cache_key, index)
@@ -222,8 +228,8 @@ class AvailabilityClient:
             if resp.status_code != 200:
                 self.last_error = f"ESPN summary HTTP {resp.status_code}"
                 return {}
-            payload: dict[str, Any] = resp.json()
-            if isinstance(payload, dict) and payload:
+            payload = _as_dict(resp.json())
+            if payload:
                 set_cached(date_str, cache_key, payload)
                 self._espn_summary_cache[event_id] = payload
                 return payload
@@ -257,8 +263,8 @@ class AvailabilityClient:
                 timeout=5,
             )
             if resp.status_code == 200:
-                data: dict[str, Any] = resp.json()
-                raw_inj = data.get("injuries") if isinstance(data.get("injuries"), list) else []
+                data = _as_dict(resp.json())
+                raw_inj = _as_list(data.get("injuries"))
                 absences = self._parse_espn_injury_items(raw_inj)
         except Exception:
             pass
@@ -271,18 +277,23 @@ class AvailabilityClient:
     def _parse_espn_injury_items(items: list[Any]) -> list[PlayerAbsence]:
         absences: list[PlayerAbsence] = []
         for entry in items:
-            if not isinstance(entry, dict):
+            entry_dict = _as_dict(entry)
+            if not entry_dict:
                 continue
-            athlete = entry.get("athlete") if isinstance(entry.get("athlete"), dict) else {}
+            athlete = _as_dict(entry_dict.get("athlete"))
             name = str(athlete.get("displayName") or athlete.get("shortName") or "").strip()
             if not name:
                 continue
-            pos_obj = athlete.get("position") if isinstance(athlete.get("position"), dict) else {}
+            pos_obj = _as_dict(athlete.get("position"))
             pos = _map_position(pos_obj.get("abbreviation") or pos_obj.get("name"))
-            raw_status = str(entry.get("status") or "").strip()
-            details = entry.get("details") if isinstance(entry.get("details"), dict) else {}
+            raw_status = str(entry_dict.get("status") or "").strip()
+            details = _as_dict(entry_dict.get("details"))
             reason = str(
-                details.get("type") or entry.get("longComment") or entry.get("shortComment") or raw_status or "Unavailable"
+                details.get("type")
+                or entry_dict.get("longComment")
+                or entry_dict.get("shortComment")
+                or raw_status
+                or "Unavailable"
             ).strip()
             status = _map_absence_status(raw_status, reason)
             absences.append(
@@ -316,46 +327,42 @@ class AvailabilityClient:
         h_abs: list[PlayerAbsence] = []
         a_abs: list[PlayerAbsence] = []
 
-        # 1. Extract league slug from header if scoreboard omitted it
-        header = summary.get("header") if isinstance(summary.get("header"), dict) else {}
-        hdr_league = header.get("league") if isinstance(header.get("league"), dict) else {}
+        header = _as_dict(summary.get("header"))
+        hdr_league = _as_dict(header.get("league"))
         resolved_slug = str(hdr_league.get("slug") or league_slug or "all").strip()
 
-        # 2. Extract injuries from summary['injuries']
-        raw_inj_groups = summary.get("injuries") if isinstance(summary.get("injuries"), list) else []
-        for grp in raw_inj_groups:
-            if not isinstance(grp, dict):
+        for grp in _as_list(summary.get("injuries")):
+            grp_dict = _as_dict(grp)
+            if not grp_dict:
                 continue
-            t_obj = grp.get("team") if isinstance(grp.get("team"), dict) else {}
+            t_obj = _as_dict(grp_dict.get("team"))
             tid = str(t_obj.get("id") or "").strip()
-            inj_list = grp.get("injuries") if isinstance(grp.get("injuries"), list) else []
+            inj_list = _as_list(grp_dict.get("injuries"))
             parsed = self._parse_espn_injury_items(inj_list)
             if tid and tid == home_id:
                 h_abs.extend(parsed)
             elif tid and tid == away_id:
                 a_abs.extend(parsed)
 
-        # 3. Supplement from team-level injuries endpoint if summary had none
         if not h_abs and home_id:
             h_abs = self._fetch_espn_team_injuries(home_id, resolved_slug, date_str)
         if not a_abs and away_id:
             a_abs = self._fetch_espn_team_injuries(away_id, resolved_slug, date_str)
 
-        # 4. Extract T-60m confirmed starting XI from summary['rosters']
         h_status: LineupStatus = "UNCONFIRMED"
         a_status: LineupStatus = "UNCONFIRMED"
         h_starters: Optional[int] = None
         a_starters: Optional[int] = None
 
-        rosters = summary.get("rosters") if isinstance(summary.get("rosters"), list) else []
-        for r_block in rosters:
-            if not isinstance(r_block, dict):
+        for r_block in _as_list(summary.get("rosters")):
+            r_dict = _as_dict(r_block)
+            if not r_dict:
                 continue
-            side = str(r_block.get("homeAway") or "").strip().lower()
-            roster_list = r_block.get("roster")
-            if not isinstance(roster_list, list) or not roster_list:
+            side = str(r_dict.get("homeAway") or "").strip().lower()
+            roster_list = _as_list(r_dict.get("roster"))
+            if not roster_list:
                 continue
-            starters = [p for p in roster_list if isinstance(p, dict) and p.get("starter") is True]
+            starters = [p for p in roster_list if _as_dict(p).get("starter") is True]
             if len(starters) >= 11:
                 if side == "home":
                     h_status = "CONFIRMED"
@@ -396,21 +403,21 @@ class AvailabilityClient:
                 )
                 if resp.status_code != 200:
                     return None
-                raw = resp.json()
-                if isinstance(raw, dict):
-                    payload = raw
+                payload = _as_dict(resp.json())
+                if payload:
                     set_cached(date_str, cache_key, payload)
             except Exception:
                 return None
 
-        docs = payload.get("doc")
-        if not isinstance(docs, list) or not docs or not isinstance(docs[0], dict):
+        docs = _as_list(payload.get("doc"))
+        if not docs:
             return None
-        data = docs[0].get("data")
-        if not isinstance(data, dict):
+        doc0 = _as_dict(docs[0])
+        data = _as_dict(doc0.get("data"))
+        if not data:
             return None
 
-        lineup = data.get("lineup") if isinstance(data.get("lineup"), dict) else {}
+        lineup = _as_dict(data.get("lineup"))
         if not lineup:
             return None
 
@@ -419,34 +426,35 @@ class AvailabilityClient:
         def _parse_sr_side(
             side_key: str,
         ) -> tuple[list[PlayerAbsence], LineupStatus, Optional[int]]:
-            side_obj = lineup.get(side_key) if isinstance(lineup.get(side_key), dict) else {}
+            side_obj = _as_dict(lineup.get(side_key))
             absences: list[PlayerAbsence] = []
-            missing = side_obj.get("missing_players") or side_obj.get("sidelined")
-            if isinstance(missing, list):
-                for m in missing:
-                    if not isinstance(m, dict):
-                        continue
-                    p_obj = m.get("player") if isinstance(m.get("player"), dict) else m
-                    p_name = str(p_obj.get("name") or "").strip()
-                    if not p_name:
-                        continue
-                    reason = str(m.get("reason") or m.get("type") or "Unavailable").strip()
-                    pos = _map_position(p_obj.get("position") or p_obj.get("type"))
-                    status = _map_absence_status(reason, reason)
-                    absences.append(
-                        PlayerAbsence(
-                            name=p_name,
-                            position=pos,
-                            status=status,
-                            reason=reason,
-                            minutes_share=0.75,
-                            goal_involvement_share=0.18 if pos in ("FWD", "MID") else 0.03,
-                            replacement_quality=0.55,
-                        )
+            missing = _as_list(side_obj.get("missing_players") or side_obj.get("sidelined"))
+            for m in missing:
+                m_dict = _as_dict(m)
+                if not m_dict:
+                    continue
+                raw_player = m_dict.get("player")
+                p_obj = _as_dict(raw_player) if isinstance(raw_player, dict) else m_dict
+                p_name = str(p_obj.get("name") or "").strip()
+                if not p_name:
+                    continue
+                reason = str(m_dict.get("reason") or m_dict.get("type") or "Unavailable").strip()
+                pos = _map_position(p_obj.get("position") or p_obj.get("type"))
+                status = _map_absence_status(reason, reason)
+                absences.append(
+                    PlayerAbsence(
+                        name=p_name,
+                        position=pos,
+                        status=status,
+                        reason=reason,
+                        minutes_share=0.75,
+                        goal_involvement_share=0.18 if pos in ("FWD", "MID") else 0.03,
+                        replacement_quality=0.55,
                     )
+                )
 
-            starters = side_obj.get("starting_lineup")
-            if isinstance(starters, list) and len(starters) >= 11:
+            starters = _as_list(side_obj.get("starting_lineup"))
+            if len(starters) >= 11:
                 status_val: LineupStatus = "CONFIRMED" if is_confirmed else "PREDICTED"
                 return absences, status_val, 11
             return absences, "UNCONFIRMED", None
@@ -521,7 +529,6 @@ class AvailabilityClient:
                     )
                     return fixture.model_copy(update={"home": updated_home, "away": updated_away})
 
-        # Fallback to Sportradar Gismo for leagues not covered by ESPN
         sr_fallback = self._fetch_sportradar_availability(fixture, date_str)
         if sr_fallback is not None:
             return sr_fallback
