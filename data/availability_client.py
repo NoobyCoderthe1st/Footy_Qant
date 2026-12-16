@@ -58,11 +58,13 @@ def _team_similarity(a: str, b: str) -> float:
 
 def _map_position(raw_pos: Any) -> PlayerPosition:
     text = str(raw_pos or "").strip().lower()
-    if any(k in text for k in ("keeper", "gk", "goalkeeper", "g")):
+    if text in ("g", "gk") or any(k in text for k in ("keeper", "goalkeeper")):
         return "GK"
-    if any(k in text for k in ("def", "back", "cb", "lb", "rb", "wb", "d")):
+    if text in ("d", "cb", "lb", "rb", "wb") or any(k in text for k in ("def", "back")):
         return "DEF"
-    if any(k in text for k in ("att", "fwd", "forward", "strik", "wing", "cf", "st", "lw", "rw", "f")):
+    if text in ("f", "cf", "st", "lw", "rw") or any(
+        k in text for k in ("att", "fwd", "forward", "strik", "wing")
+    ):
         return "FWD"
     return "MID"
 
