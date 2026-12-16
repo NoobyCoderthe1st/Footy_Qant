@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 
 from booker.odds_auditor import AuditedLeg, run_hostile_audit
 from booker.sportradar_client import SportradarGismoClient, resolve_event_id
+from data.availability_client import FotMobAvailabilityClient
 from data.fetcher import FootballDataFetcher
 from data.storage import load_slips, update_slip_by_id
 from engine.ai_scout import AIScout
@@ -22,7 +23,16 @@ from engine.quant_model import (
     propose_frontier_selection,
 )
 from engine.slip_builder import book_audited_legs, export_picks_json
-from models.domain import Fixture, FormChar, LegAudit, Selection, TeamMetrics
+from models.domain import (
+    AbsenceStatus,
+    Fixture,
+    FormChar,
+    LegAudit,
+    PlayerAbsence,
+    PlayerPosition,
+    Selection,
+    TeamMetrics,
+)
 
 load_dotenv(override=False)
 
@@ -33,9 +43,28 @@ for key, default in {
     "approved_legs": [],
     "rejected_legs": [],
     "last_booking_code": None,
+    "availability_logs": {},
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
+
+
+def _format_availability_badge(f: Fixture) -> str:
+    h_out = [f"{p.name} ({p.status[:3]})" for p in f.home.absences]
+    a_out = [f"{p.name} ({p.status[:3]})" for p in f.away.absences]
+    if h_out or a_out:
+        return f"H: {', '.join(h_out) or '—'} | A: {', '.join(a_out) or '—'}"
+    if (
+        f.home.missing_key_spine
+        or f.away.missing_key_spine
+        or f.home.attacking_injuries
+        or f.away.attacking_injuries
+    ):
+        return (
+            f"Flags (H att:{f.home.attacking_injuries}/spine:{int(f.home.missing_key_spine)}, "
+            f"A att:{f.away.attacking_injuries}/spine:{int(f.away.missing_key_spine)})"
+        )
+    return "None detected"
 
 
 def _build_manual_selection(
@@ -46,8 +75,11 @@ def _build_manual_selection(
     raw_v4_matches: list[dict],
     sr_client: Optional[SportradarGismoClient],
     date_str: str,
+    avail_client: Optional[FotMobAvailabilityClient] = None,
+    scout: Optional[AIScout] = None,
+    avail_logs: Optional[dict[str, dict[str, str]]] = None,
 ) -> Selection:
-    """Enriches via football-data.org first, then Sportradar Gismo for secondary leagues."""
+    """Enriches via football-data.org / Sportradar Gismo, then attaches FotMob & AIScout availability."""
     home_name = item["home"]
     away_name = item["away"]
     fixture: Optional[Fixture] = None
@@ -109,6 +141,35 @@ def _build_manual_selection(
             away=a_metrics,
         )
 
+    # 4. Deterministic FotMob availability + optional AIScout synthesis with telemetry
+    fm_status = "Skipped"
+    if avail_client is not None:
+        try:
+            fixture = avail_client.enrich_fixture_availability(fixture, date_str)
+            total_fm = len(fixture.home.absences) + len(fixture.away.absences)
+            fm_status = (
+                f"{total_fm} out ({fixture.home.lineup_status}/{fixture.away.lineup_status})"
+                if total_fm or fixture.home.lineup_status != "UNCONFIRMED"
+                else "0 listed"
+            )
+        except Exception as exc:
+            fm_status = f"Error: {exc}"
+
+    ai_status = "Disabled"
+    if scout is not None and not fixture.fixture_id.startswith("manual_"):
+        try:
+            fixture, ai_summary = scout.enrich_fixture(fixture)
+            ai_status = ai_summary
+        except Exception as exc:
+            ai_status = f"Error: {exc}"
+
+    if avail_logs is not None:
+        avail_logs[fixture.fixture_id] = {
+            "match": f"{fixture.home.name} vs {fixture.away.name}",
+            "fotmob": fm_status,
+            "ai_scout": ai_status,
+        }
+
     return Selection.model_validate(
         {
             "fixture": fixture,
@@ -128,12 +189,68 @@ def _render_audit_results(
     if not approved and not rejected:
         return
 
-    if not approved and not rejected:
-        return
-
     if st.session_state.get("last_booking_code"):
         st.success(f"Active Football.com Booking Code: **{st.session_state['last_booking_code']}**")
-        
+
+    if approved:
+        pos_opts: list[PlayerPosition] = ["MID", "FWD", "DEF", "GK"]
+        status_opts: list[AbsenceStatus] = ["SUSPENDED", "OUT", "DOUBTFUL"]
+
+        with st.expander("Manual Lineup / Suspension Override (AiScore / FotMob Check)"):
+            for leg in approved:
+                sel = leg.report.selection
+                fx = sel.fixture
+                fid = fx.fixture_id
+
+                existing_summary = []
+                for p in fx.home.absences:
+                    existing_summary.append(f"Home: {p.name} ({p.position}, {p.status})")
+                for p in fx.away.absences:
+                    existing_summary.append(f"Away: {p.name} ({p.position}, {p.status})")
+                if existing_summary:
+                    st.caption("Auto-detected: " + " | ".join(existing_summary))
+
+                c1, c2, c3, c4, c5 = st.columns([2, 1, 1, 1, 1])
+                c1.markdown(f"**{fx.home.name} vs {fx.away.name}**")
+                side_choice = c2.selectbox(
+                    "Side", ["None", "Home", "Away"], key=f"ov_side_{key_prefix}_{fid}"
+                )
+                pos_choice = c3.selectbox(
+                    "Pos", pos_opts, key=f"ov_pos_{key_prefix}_{fid}"
+                )
+                abs_status = c4.selectbox(
+                    "Status", status_opts, key=f"ov_st_{key_prefix}_{fid}"
+                )
+                impact_pct = c5.slider(
+                    "Goal/Spine %", 5, 40, 25, step=5, key=f"ov_imp_{key_prefix}_{fid}"
+                )
+                player_name = st.text_input(
+                    "Missing Player Name (e.g. Yoshio Koizumi)",
+                    value="",
+                    key=f"ov_name_{key_prefix}_{fid}",
+                )
+
+                if side_choice != "None" and player_name.strip():
+                    manual_abs = PlayerAbsence(
+                        name=player_name.strip(),
+                        position=pos_choice,
+                        status=abs_status,
+                        minutes_share=0.85,
+                        goal_involvement_share=(
+                            impact_pct / 100.0 if pos_choice in ("FWD", "MID") else 0.0
+                        ),
+                        replacement_quality=0.50,
+                    )
+                    target_team = fx.home if side_choice == "Home" else fx.away
+                    if not any(
+                        p.name.lower() == manual_abs.name.lower() for p in target_team.absences
+                    ):
+                        target_team.absences.append(manual_abs)
+                        if pos_choice in ("GK", "DEF"):
+                            target_team.missing_key_spine = True
+                        elif impact_pct >= 10:
+                            target_team.attacking_injuries = max(target_team.attacking_injuries, 1)
+
     verdict = build_5x_verdict_slip(approved, target_odds=target_odds)
     chosen = verdict.selected_legs
 
@@ -167,7 +284,9 @@ def _render_audit_results(
                 {
                     "Match": f"{f.home.name} vs {f.away.name}",
                     "League": f.league,
+                    "Availability": _format_availability_badge(f),
                     "Ranks": "Manual" if is_manual else f"{f.home.rank} vs {f.away.rank}",
+                    "Lineup": f"{f.home.lineup_status}/{f.away.lineup_status}",
                     "Match Flow": f"{flow.script} ({flow.lambda_home}–{flow.lambda_away} Est. xG)",
                     "Top Scorelines": flow.top_scorelines or "—",
                     "Market": sel.market,
@@ -180,12 +299,28 @@ def _render_audit_results(
             )
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
+    if approved:
+        with st.expander("Availability & AI Scout Diagnostics (Full Unclipped Logs)", expanded=True):
+            avail_logs = st.session_state.get("availability_logs", {})
+            for leg in approved:
+                fx = leg.report.selection.fixture
+                flow = verdict.analyses.get(fx.fixture_id) or analyze_match_flow(fx)
+                log_entry = avail_logs.get(fx.fixture_id, {})
+                st.markdown(
+                    f"**{fx.home.name} vs {fx.away.name}** — "
+                    f"FotMob: `{log_entry.get('fotmob', 'N/A')}` | "
+                    f"AI Scout: `{log_entry.get('ai_scout', 'N/A')}`  \n"
+                    f"Model Rationale: *{flow.script_rationale}*"
+                )
+
     chosen_ids = {leg.report.selection.fixture.fixture_id for leg in chosen}
     extra_approved = [
         leg for leg in approved if leg.report.selection.fixture.fixture_id not in chosen_ids
     ]
     if extra_approved:
-        with st.expander(f"Additional 24-Rule Approved Legs ({len(extra_approved)} Excluded by +EV / League Filter)"):
+        with st.expander(
+            f"Additional 24-Rule Approved Legs ({len(extra_approved)} Excluded by +EV / League Filter)"
+        ):
             extra_rows = []
             for leg in extra_approved:
                 sel = leg.report.selection
@@ -197,11 +332,13 @@ def _render_audit_results(
                     {
                         "Match": f"{f.home.name} vs {f.away.name}",
                         "League": f.league,
+                        "Availability": _format_availability_badge(f),
                         "Market": sel.market,
                         "Pick": sel.outcome,
                         "Model Prob": f"{p_model:.0%}",
                         "Live Odds": str(sel.odds or "—"),
                         "Edge (EV)": f"{leg_ev:+.1%}",
+                        "Scout / Rationale": flow.script_rationale,
                     }
                 )
             st.dataframe(pd.DataFrame(extra_rows), use_container_width=True, hide_index=True)
@@ -269,7 +406,7 @@ def _render_audit_results(
                 )
             st.dataframe(pd.DataFrame(veto_rows), use_container_width=True, hide_index=True)
 
-            
+
 # --- SIDEBAR CONTROLS ---
 with st.sidebar:
     st.header("Slip Settings")
@@ -295,20 +432,23 @@ tab_auto, tab_json, tab_history, tab_pm = st.tabs(
 with tab_auto:
     st.caption(
         "Pulls live 2026 fixtures, standings, and H2H from football-data.org (12 major competitions, "
-        "cached daily), runs Dixon-Coles Match Flow + 24 Veteran Rules, and audits live Football.com odds."
+        "cached daily), enriches FotMob injuries/lineups, runs Dixon-Coles Match Flow + 24 Veteran Rules, "
+        "and audits live Football.com odds."
     )
     c1, c2, c3 = st.columns(3)
     selected_date = c1.date_input("Match Date", value=date.today())
     max_fixtures = c2.slider("Max Fixtures to Inspect", 5, 30, 15)
-    use_ai_scout = c3.checkbox("Enable Gemini AI Scout (Injuries/Fatigue)", value=False)
+    use_ai_scout = c3.checkbox("Enable Gemini AI Scout (Injuries/Fatigue)", value=gemini_ready)
 
     if st.button("Run Full Pipeline", type="primary", key="auto_run_btn"):
         st.session_state["last_booking_code"] = None
         st.session_state["approved_legs"] = []
         st.session_state["rejected_legs"] = []
+        st.session_state["availability_logs"] = {}
         date_str = selected_date.isoformat()
         try:
             fetcher = FootballDataFetcher()
+            avail_client = FotMobAvailabilityClient()
             scout = AIScout() if use_ai_scout else None
             now_utc = datetime.now(timezone.utc)
             fixtures: list[Fixture] = []
@@ -320,7 +460,8 @@ with tab_auto:
                 try:
                     raw_matches = fetcher.fetch_raw_fixtures(date_str)
                     upcoming_v4 = [
-                        r for r in raw_matches
+                        r
+                        for r in raw_matches
                         if r.get("status") in ("SCHEDULED", "TIMED")
                         and datetime.fromisoformat(r["utcDate"].replace("Z", "+00:00")) > now_utc
                     ][:max_fixtures]
@@ -366,17 +507,44 @@ with tab_auto:
                 )
             else:
                 candidates: list[Selection] = []
+                avail_logs: dict[str, dict[str, str]] = {}
                 progress = st.progress(
-                    0.0, text=f"Running Dixon-Coles Match Flow on {len(fixtures)} fixtures..."
+                    0.0,
+                    text=f"Enriching FotMob availability & running Dixon-Coles on {len(fixtures)} fixtures...",
                 )
                 for idx, fixture in enumerate(fixtures):
+                    fm_status = "0 listed"
+                    try:
+                        fixture = avail_client.enrich_fixture_availability(fixture, date_str)
+                        total_fm = len(fixture.home.absences) + len(fixture.away.absences)
+                        fm_status = (
+                            f"{total_fm} out ({fixture.home.lineup_status}/{fixture.away.lineup_status})"
+                            if total_fm or fixture.home.lineup_status != "UNCONFIRMED"
+                            else "0 listed"
+                        )
+                    except Exception as exc:
+                        fm_status = f"Error: {exc}"
+
+                    ai_status = "Disabled"
                     if scout is not None:
-                        fixture, _ = scout.enrich_fixture(fixture)
+                        try:
+                            fixture, ai_summary = scout.enrich_fixture(fixture)
+                            ai_status = ai_summary
+                        except Exception as exc:
+                            ai_status = f"Error: {exc}"
+
+                    avail_logs[fixture.fixture_id] = {
+                        "match": f"{fixture.home.name} vs {fixture.away.name}",
+                        "fotmob": fm_status,
+                        "ai_scout": ai_status,
+                    }
+
                     sel = propose_frontier_selection(fixture)
                     if sel is not None:
                         candidates.append(sel)
                     progress.progress((idx + 1) / len(fixtures))
                 progress.empty()
+                st.session_state["availability_logs"] = avail_logs
 
                 if not candidates:
                     st.error(
@@ -406,12 +574,18 @@ with tab_auto:
 with tab_json:
     st.caption(
         "Paste any picks.json array to pull live Football.com odds, enrich stats from football-data.org "
-        "or Sportradar Gismo, enforce Rules 12/13/21, and generate a booking code immediately."
+        "or Sportradar Gismo, check FotMob availability, enforce Rules 12/13/21, and generate a booking code."
     )
-    raw_json = st.text_area("Paste picks.json array", height=240, placeholder='[{"home": "Atalanta", ...}]')
+    raw_json = st.text_area(
+        "Paste picks.json array", height=240, placeholder='[{"home": "Atalanta", ...}]'
+    )
+    use_ai_scout_json = st.checkbox(
+        "Enable Gemini AI Scout (Injuries/Fatigue)", value=gemini_ready, key="json_ai_scout"
+    )
 
     if st.button("Run Live Odds Audit on JSON", type="primary", key="json_run_btn"):
         st.session_state["last_booking_code"] = None
+        st.session_state["availability_logs"] = {}
         try:
             items = json.loads(raw_json)
             if not isinstance(items, list) or not items:
@@ -433,12 +607,26 @@ with tab_json:
             except Exception:
                 sr_client = None
 
+            avail_client_json = FotMobAvailabilityClient()
+            scout_json = AIScout() if use_ai_scout_json else None
+            json_avail_logs: dict[str, dict[str, str]] = {}
+
             selections = [
                 _build_manual_selection(
-                    item, i, now_utc, fetcher, raw_v4_matches, sr_client, today_str
+                    item,
+                    i,
+                    now_utc,
+                    fetcher,
+                    raw_v4_matches,
+                    sr_client,
+                    today_str,
+                    avail_client=avail_client_json,
+                    scout=scout_json,
+                    avail_logs=json_avail_logs,
                 )
                 for i, item in enumerate(items)
             ]
+            st.session_state["availability_logs"] = json_avail_logs
 
             with st.spinner(f"Pulling live Football.com odds for {len(selections)} legs..."):
                 approved, rejected = run_hostile_audit(selections, delay=delay_sec)
@@ -572,7 +760,7 @@ with tab_pm:
                 new_score = e1.text_input(
                     "Final Score", value=chosen_audit.final_score, key=f"pm_score_{slip.id}_{sel_idx}"
                 )
-                status_opts: list[Literal["WON", "LOST", "VOID", "PENDING"]] = [
+                status_opts_pm: list[Literal["WON", "LOST", "VOID", "PENDING"]] = [
                     "WON",
                     "LOST",
                     "VOID",
@@ -580,8 +768,8 @@ with tab_pm:
                 ]
                 new_status = e2.selectbox(
                     "Status",
-                    status_opts,
-                    index=status_opts.index(chosen_audit.status),
+                    status_opts_pm,
+                    index=status_opts_pm.index(chosen_audit.status),
                     key=f"pm_status_{slip.id}_{sel_idx}",
                 )
                 new_tag = e3.text_input(

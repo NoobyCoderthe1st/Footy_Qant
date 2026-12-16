@@ -1,5 +1,6 @@
+import json
 import os
-import re
+from collections.abc import Sequence
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -7,7 +8,22 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, Field
 
-from models.domain import Fixture, ScoutFlags, Selection
+from models.domain import (
+    AbsenceStatus,
+    Fixture,
+    PlayerAbsence,
+    PlayerPosition,
+    ScoutFlags,
+    Selection,
+    TeamMetrics,
+)
+
+
+class ScoutPlayerOut(BaseModel):
+    name: str
+    position: PlayerPosition = "MID"
+    status: AbsenceStatus = "OUT"
+    goal_involvement_share: float = Field(default=0.15, ge=0.0, le=0.5)
 
 
 class ScoutOutput(BaseModel):
@@ -16,10 +32,12 @@ class ScoutOutput(BaseModel):
     away_missing_key_spine: bool = False
     home_attacking_injuries: int = Field(ge=0, default=0)
     away_attacking_injuries: int = Field(ge=0, default=0)
+    home_absences: list[ScoutPlayerOut] = Field(default_factory=list)
+    away_absences: list[ScoutPlayerOut] = Field(default_factory=list)
     summary: str = "No major qualitative red flags found."
 
 
-def _form_points(last_5: list[str]) -> int:
+def _form_points(last_5: Sequence[str]) -> int:
     pts = {"W": 3, "D": 1, "L": 0}
     return sum(pts.get(ch, 0) for ch in last_5)
 
@@ -115,24 +133,76 @@ def propose_selection(fixture: Fixture) -> Optional[Selection]:
     return None
 
 
+def _extract_first_json_object(raw_text: str) -> Optional[str]:
+    start = raw_text.find("{")
+    if start == -1:
+        return None
+    try:
+        _, end = json.JSONDecoder().raw_decode(raw_text, start)
+        return raw_text[start:end]
+    except json.JSONDecodeError:
+        return None
+
+
+def _merge_team_absences(team: TeamMetrics, scout_items: list[ScoutPlayerOut]) -> None:
+    existing = {p.name.lower().strip() for p in team.absences}
+    for item in scout_items:
+        clean_name = item.name.strip()
+        if not clean_name or clean_name.lower() in existing:
+            continue
+        team.absences.append(
+            PlayerAbsence(
+                name=clean_name,
+                position=item.position,
+                status=item.status,
+                reason="AI Scout web grounding",
+                minutes_share=0.75,
+                goal_involvement_share=(
+                    item.goal_involvement_share if item.position in ("FWD", "MID") else 0.0
+                ),
+                replacement_quality=0.55,
+            )
+        )
+        existing.add(clean_name.lower())
+        if item.status in ("OUT", "SUSPENDED"):
+            if item.position in ("GK", "DEF"):
+                team.missing_key_spine = True
+            elif item.goal_involvement_share >= 0.10:
+                team.attacking_injuries = max(team.attacking_injuries, 1)
+
+
 class AIScout:
     def __init__(
         self, api_key: Optional[str] = None, model: Optional[str] = None
     ) -> None:
         load_dotenv(override=False)  # Preserves system Windows env vars if already set
         self.api_key = api_key or os.getenv("GEMINI_API_KEY")
-        self.model = model or os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+        self.model = model or os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
         self.client = genai.Client(api_key=self.api_key) if self.api_key else None
+        self._quota_exhausted = False
 
     def enrich_fixture(self, fixture: Fixture) -> tuple[Fixture, str]:
-        """Uses Gemini + Google Search to populate ScoutFlags and key injury metrics."""
+        """Uses Gemini + Google Search to synthesize qualitative flags and supplement absences."""
         if self.client is None:
             return fixture, "Skipped AI Scout (GEMINI_API_KEY not set)."
+        if self._quota_exhausted:
+            return fixture, "Quota 429 (paused for rest of run — using FotMob/Manual only)"
 
         match_date = fixture.kickoff.strftime("%Y-%m-%d")
+        known_h = [f"{p.name} ({p.status})" for p in fixture.home.absences]
+        known_a = [f"{p.name} ({p.status})" for p in fixture.away.absences]
+        known_context = ""
+        if known_h or known_a:
+            known_context = (
+                f"Already confirmed unavailable — {fixture.home.name}: {known_h or 'none'}; "
+                f"{fixture.away.name}: {known_a or 'none'}. Only add OTHER confirmed key absences.\n"
+            )
+
         prompt = (
-            f"Search live football news for {fixture.home.name} vs {fixture.away.name} "
-            f"in {fixture.league} on {match_date}. Return ONLY a valid JSON object matching:\n"
+            f"Search live football team news, suspensions, and injuries for {fixture.home.name} vs "
+            f"{fixture.away.name} in {fixture.league} on {match_date}.\n"
+            f"{known_context}"
+            "Return ONLY a valid JSON object matching:\n"
             "{\n"
             '  "scout": {\n'
             '    "is_local_derby": bool,\n'
@@ -145,6 +215,8 @@ class AIScout:
             '  "away_missing_key_spine": bool,\n'
             '  "home_attacking_injuries": int,\n'
             '  "away_attacking_injuries": int,\n'
+            '  "home_absences": [{"name": str, "position": "GK|DEF|MID|FWD", "status": "OUT|SUSPENDED|DOUBTFUL", "goal_involvement_share": float}],\n'
+            '  "away_absences": [{"name": str, "position": "GK|DEF|MID|FWD", "status": "OUT|SUSPENDED|DOUBTFUL", "goal_involvement_share": float}],\n'
             '  "summary": "One concise sentence under 140 chars."\n'
             "}"
         )
@@ -155,19 +227,42 @@ class AIScout:
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     tools=[types.Tool(google_search=types.GoogleSearch())],
+                    temperature=0.1,
                 ),
             )
+
             raw_text = response.text or ""
-            match = re.search(r"\{.*\}", raw_text, re.DOTALL)
-            if not match:
+            json_blob = _extract_first_json_object(raw_text)
+            if not json_blob:
                 return fixture, "AI Scout returned non-JSON text; kept defaults."
 
-            parsed = ScoutOutput.model_validate_json(match.group(0))
+            parsed = ScoutOutput.model_validate_json(json_blob)
+            if fixture.is_derby:
+                parsed.scout.is_local_derby = True
             fixture.scout = parsed.scout
-            fixture.home.missing_key_spine = parsed.home_missing_key_spine
-            fixture.away.missing_key_spine = parsed.away_missing_key_spine
-            fixture.home.attacking_injuries = parsed.home_attacking_injuries
-            fixture.away.attacking_injuries = parsed.away_attacking_injuries
+            if parsed.scout.is_local_derby:
+                fixture.is_derby = True
+
+            fixture.home.missing_key_spine = (
+                fixture.home.missing_key_spine or parsed.home_missing_key_spine
+            )
+            fixture.away.missing_key_spine = (
+                fixture.away.missing_key_spine or parsed.away_missing_key_spine
+            )
+            fixture.home.attacking_injuries = max(
+                fixture.home.attacking_injuries, parsed.home_attacking_injuries
+            )
+            fixture.away.attacking_injuries = max(
+                fixture.away.attacking_injuries, parsed.away_attacking_injuries
+            )
+
+            _merge_team_absences(fixture.home, parsed.home_absences)
+            _merge_team_absences(fixture.away, parsed.away_absences)
+
             return fixture, parsed.summary
         except Exception as exc:
-            return fixture, f"AI Scout fallback ({exc})."
+            err_msg = str(exc)
+            if "429" in err_msg or "RESOURCE_EXHAUSTED" in err_msg:
+                self._quota_exhausted = True
+                return fixture, "Quota 429 (free-tier limit reached — using FotMob/Manual only)"
+            return fixture, f"AI Scout fallback ({err_msg[:120]})"
