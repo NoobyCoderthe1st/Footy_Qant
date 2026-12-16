@@ -1,2 +1,10 @@
 .env
 cache/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.env
+.streamlit/secrets.toml
+data/cache/
+picks.json

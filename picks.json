@@ -1,36 +1,15 @@
 [
   {
-    "home": "Juventus",
-    "away": "Monza",
+    "home": "G Osaka",
+    "away": "Kashiwa",
     "market": "Double Chance",
-    "outcome": "Home or Draw"
+    "outcome": "Draw or Away"
   },
   {
-    "home": "SL Benfica",
-    "away": "Braga",
+    "home": "Munich",
+    "away": "Barcelona",
     "market": "Over/Under",
-    "specifier": "total=1.5",
-    "outcome": "Over 1.5"
-  },
-  {
-    "home": "Atalanta",
-    "away": "Genoa",
-    "market": "Over/Under",
-    "specifier": "total=1.5",
-    "outcome": "Over 1.5"
-  },
-  {
-    "home": "Hull City",
-    "away": "Tottenham",
-    "market": "Over/Under",
-    "specifier": "total=1.5",
-    "outcome": "Over 1.5"
-  },
-  {
-    "home": "Espanyol",
-    "away": "Celta",
-    "market": "Over/Under",
-    "specifier": "total=1.5",
-    "outcome": "Over 1.5"
+    "specifier": "total=2.5",
+    "outcome": "Over 2.5"
   }
 ]

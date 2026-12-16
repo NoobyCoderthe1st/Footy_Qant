@@ -103,3 +103,39 @@ def test_5x_slip_clears_with_three_uncorrelated_plus_ev_legs() -> None:
     assert verdict.possible_today is True
     assert verdict.total_odds == Decimal("5.36")
     assert len(verdict.selected_legs) == 3    
+
+
+def test_availability_injuries_and_fatigue_discount_home_lambda() -> None:
+    baseline_fx = _make_fixture(
+        "f_base", "La Liga", 19, h_rank=2, a_rank=16, h_att=2.2, h_def=0.7, a_att=0.8, a_def=1.8
+    )
+    injured_fx = baseline_fx.model_copy(deep=True)
+    object.__setattr__(injured_fx, "home_missing_key_players", 2)
+    object.__setattr__(injured_fx, "home_fatigue", True)
+
+    base_flow = analyze_match_flow(baseline_fx)
+    inj_flow = analyze_match_flow(injured_fx)
+
+    assert inj_flow.lambda_home < base_flow.lambda_home
+    assert "Availability:" in inj_flow.script_rationale
+
+
+def test_youth_reserve_squad_caps_market_at_double_chance() -> None:
+    fx = _make_fixture(
+        "f_nxt",
+        "Belgium - Challenger Pro League",
+        19,
+        h_rank=1,
+        a_rank=12,
+        h_att=2.4,
+        h_def=0.6,
+        a_att=0.7,
+        a_def=2.0,
+    )
+    fx.home.name = "Beerschot"
+    fx.away.name = "NXT"
+
+    flow = analyze_match_flow(fx)
+    assert flow.recommended_market == "Double Chance"
+    assert flow.recommended_outcome == "Home or Draw"
+    assert "Youth/Reserve Volatility" in flow.script_rationale

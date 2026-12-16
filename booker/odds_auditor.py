@@ -37,13 +37,26 @@ def run_hostile_audit(
             event_id = resolve_event_id(home, away)
             markets = fetch_event_markets(event_id)
 
-            order_payload, live_odds = extract_selection_with_odds(
-                event_id=event_id,
-                markets=markets,
-                market_name=sel.market,
-                outcome_desc=sel.outcome,
-                specifier=sel.specifier,
-            )
+            try:
+                order_payload, live_odds = extract_selection_with_odds(
+                    event_id=event_id,
+                    markets=markets,
+                    market_name=sel.market,
+                    outcome_desc=sel.outcome,
+                    specifier=sel.specifier,
+                )
+            except (ValueError, RuntimeError):
+                if sel.market != "1X2 - 2UP":
+                    raise
+                order_payload, live_odds = extract_selection_with_odds(
+                    event_id=event_id,
+                    markets=markets,
+                    market_name="1X2",
+                    outcome_desc=sel.outcome,
+                    specifier=sel.specifier,
+                )
+                sel = sel.model_copy(update={"market": "1X2"})
+
             home_win, away_win = extract_1x2_odds(markets)
 
             # Attach live odds to the Selection's MarketContext

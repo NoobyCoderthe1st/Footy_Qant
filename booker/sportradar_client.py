@@ -1,17 +1,16 @@
 import math
 import os
-
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
 from typing import Any, Optional
-from datetime import datetime, timedelta, timezone
+
 from curl_cffi import requests as cffi_requests
 from dotenv import load_dotenv
-from data.cache import get_cached, set_cached
-from models.domain import Fixture, FormChar, TeamMetrics
 
 import booker.client as fb_client_mod
 import booker.matcher as fb_matcher_mod
+from data.cache import get_cached, set_cached
+from models.domain import Fixture, FormChar, TeamMetrics
 
 GISMO_BASE_URL = "https://lmt.fn.sportradar.com/common/en/Etc:UTC/gismo"
 FB_SEARCH_URL = "https://www.football.com/api/ng/factsCenter/event/search"
@@ -131,6 +130,8 @@ class SportradarGismoClient:
             "Origin": "https://www.football.com",
             "Referer": "https://www.football.com/",
         }
+        self.last_discovery_error: Optional[str] = None
+
 
     def _get_gismo_doc(
         self,
@@ -192,7 +193,7 @@ class SportradarGismoClient:
 
         if match.get("cancelled") or match.get("walkover"):
             return None, None, "VOID"
-
+        
         status_obj = match.get("status") if isinstance(match.get("status"), dict) else {}
         short_status = str(status_obj.get("shortName") or "").upper()
         match_status = str(match.get("matchstatus") or "").lower()
@@ -213,6 +214,7 @@ class SportradarGismoClient:
             f"sr_livetable_{season_id}",
         )
 
+
     def fetch_form_map(self, season_id: int | str, date_str: str) -> dict[int, list[FormChar]]:
         """Fetches last-5 form per team ID from stats_formtable/{season_id}."""
         try:
@@ -226,8 +228,14 @@ class SportradarGismoClient:
 
         form_map: dict[int, list[FormChar]] = {}
         for table in data.get("tables") or []:
+            if not isinstance(table, dict):
+                continue
             for row in table.get("tablerows") or []:
-                team = row.get("team") or {}
+                if not isinstance(row, dict):
+                    continue
+                team = row.get("team")
+                if not isinstance(team, dict):
+                    continue
                 raw_form = row.get("form") or row.get("formTotal")
                 parsed = self._parse_gismo_form(raw_form)
                 if not parsed:
@@ -237,6 +245,7 @@ class SportradarGismoClient:
                 if team.get("uid") is not None:
                     form_map[int(team["uid"])] = parsed
         return form_map
+
 
     def fetch_h2h_metrics(
         self,
@@ -313,7 +322,14 @@ class SportradarGismoClient:
         w = round((int(row.get("winTotal") or 0) / played) * 5)
         d = round((int(row.get("drawTotal") or 0) / played) * 5)
         l = max(0, 5 - w - d)
-        sample: list[FormChar] = (["W"] * w + ["D"] * d + ["L"] * l)[:5]
+        sample: list[FormChar] = []
+        for _ in range(w):
+            sample.append("W")
+        for _ in range(d):
+            sample.append("D")
+        for _ in range(l):
+            sample.append("L")
+        sample = sample[:5]
         while len(sample) < 5:
             sample.append("D")
         return sample
@@ -429,16 +445,39 @@ class SportradarGismoClient:
             else datetime.now(timezone.utc)
         )
 
-        h_home_gp = max(1, int(h_row.get("home") or 1))
-        h_away_gp = max(1, int(h_row.get("away") or 1))
-        a_home_gp = max(1, int(a_row.get("home") or 1))
-        a_away_gp = max(1, int(a_row.get("away") or 1))
+        # Compute actual competition-wide home/away goal averages from the live table
+        total_home_gp = sum(int(r.get("home") or 0) for r in chosen_table.get("tablerows") or [])
+        total_away_gp = sum(int(r.get("away") or 0) for r in chosen_table.get("tablerows") or [])
+        total_home_gf = sum(int(r.get("goalsForHome") or 0) for r in chosen_table.get("tablerows") or [])
+        total_away_gf = sum(int(r.get("goalsForAway") or 0) for r in chosen_table.get("tablerows") or [])
+
+        lg_avg_home = round(total_home_gf / total_home_gp, 3) if total_home_gp >= 10 else 1.48
+        lg_avg_away = round(total_away_gf / total_away_gp, 3) if total_away_gp >= 10 else 1.16
+
+        # Bayesian shrinkage (prior weight = 4 games at league average) prevents 1-2 game flukes
+        prior_games = 4.0
+        h_home_gp = float(int(h_row.get("home") or 0))
+        h_away_gp = float(int(h_row.get("away") or 0))
+        a_home_gp = float(int(a_row.get("home") or 0))
+        a_away_gp = float(int(a_row.get("away") or 0))
+
+        h_home_att = (int(h_row.get("goalsForHome") or 0) + prior_games * lg_avg_home) / (h_home_gp + prior_games)
+        h_home_def = (int(h_row.get("goalsAgainstHome") or 0) + prior_games * lg_avg_away) / (h_home_gp + prior_games)
+        h_away_att = (int(h_row.get("goalsForAway") or 0) + prior_games * lg_avg_away) / (h_away_gp + prior_games)
+        h_away_def = (int(h_row.get("goalsAgainstAway") or 0) + prior_games * lg_avg_home) / (h_away_gp + prior_games)
+
+        a_home_att = (int(a_row.get("goalsForHome") or 0) + prior_games * lg_avg_home) / (a_home_gp + prior_games)
+        a_home_def = (int(a_row.get("goalsAgainstHome") or 0) + prior_games * lg_avg_away) / (a_home_gp + prior_games)
+        a_away_att = (int(a_row.get("goalsForAway") or 0) + prior_games * lg_avg_away) / (a_away_gp + prior_games)
+        a_away_def = (int(a_row.get("goalsAgainstAway") or 0) + prior_games * lg_avg_home) / (a_away_gp + prior_games)
 
         return Fixture(
             fixture_id=f"sr:match:{numeric_id}",
             league=league_name,
             league_tier=self._infer_league_tier(tourney, league_tier_override),
             league_size=league_size,
+            league_avg_home_goals=lg_avg_home,
+            league_avg_away_goals=lg_avg_away,
             kickoff=kickoff,
             is_derby=bool(match.get("localderby", False)),
             home=TeamMetrics(
@@ -450,10 +489,10 @@ class SportradarGismoClient:
                 avg_total_goals_last_5=h_avg_tg,
                 over_15_rate_last_5=h_o15,
                 xg_last_5=float(h_gf5),
-                home_attack_rate=round(int(h_row.get("goalsForHome") or 0) / h_home_gp, 3),
-                home_concede_rate=round(int(h_row.get("goalsAgainstHome") or 0) / h_home_gp, 3),
-                away_attack_rate=round(int(h_row.get("goalsForAway") or 0) / h_away_gp, 3),
-                away_concede_rate=round(int(h_row.get("goalsAgainstAway") or 0) / h_away_gp, 3),
+                home_attack_rate=round(h_home_att, 3),
+                home_concede_rate=round(h_home_def, 3),
+                away_attack_rate=round(h_away_att, 3),
+                away_concede_rate=round(h_away_def, 3),
             ),
             away=TeamMetrics(
                 name=away_info.get("name") or away_info.get("mediumname", "Away"),
@@ -464,10 +503,10 @@ class SportradarGismoClient:
                 avg_total_goals_last_5=a_avg_tg,
                 over_15_rate_last_5=a_o15,
                 xg_last_5=float(a_gf5),
-                home_attack_rate=round(int(a_row.get("goalsForHome") or 0) / a_home_gp, 3),
-                home_concede_rate=round(int(a_row.get("goalsAgainstHome") or 0) / a_home_gp, 3),
-                away_attack_rate=round(int(a_row.get("goalsForAway") or 0) / a_away_gp, 3),
-                away_concede_rate=round(int(a_row.get("goalsAgainstAway") or 0) / a_away_gp, 3),
+                home_attack_rate=round(a_home_att, 3),
+                home_concede_rate=round(a_home_def, 3),
+                away_attack_rate=round(a_away_att, 3),
+                away_concede_rate=round(a_away_def, 3),
             ),
             h2h_played=h2h_played,
             h2h_draws=h2h_draws,

@@ -1,7 +1,8 @@
 import math
+
 from decimal import Decimal
 from typing import Literal, Optional
-
+from collections.abc import Sequence
 from pydantic import BaseModel, Field
 
 from booker.odds_auditor import AuditedLeg
@@ -42,6 +43,8 @@ class MatchFlowAnalysis(BaseModel):
     recommended_specifier: Optional[str] = None
     recommended_prob: float = 0.0
     confidence_score: float = 0.0
+    top_scorelines: str = ""
+    data_source: str = "Goals Proxy (No Optical xG)"
 
 
 class DailySlateVerdict(BaseModel):
@@ -71,7 +74,7 @@ def _dixon_coles_tau(x: int, y: int, lam_h: float, lam_a: float, rho: float) -> 
     return 1.0
 
 
-def _form_momentum_multiplier(last_5: list[str]) -> float:
+def _form_momentum_multiplier(last_5: Sequence[str]) -> float:
     """Weights recent matches heavier (oldest -> newest) into a [0.86, 1.14] scalar."""
     if not last_5:
         return 1.0
@@ -82,9 +85,113 @@ def _form_momentum_multiplier(last_5: list[str]) -> float:
     ratio = earned / max(0.1, max_pts)
     return 0.86 + (0.28 * ratio)
 
+YOUTH_RESERVE_TOKENS = (
+    "u23",
+    "u21",
+    "u19",
+    "youth",
+    "next gen",
+    "reserve",
+    "reserves",
+    "jong ",
+    " nxt",
+    " ii",
+)
+
+
+def _is_youth_or_reserve_fixture(fixture: Fixture) -> bool:
+    """Detects U23/reserve squads where senior first-team drop-downs create lineup swings."""
+    haystack = f" {fixture.league} {fixture.home.name} {fixture.away.name} ".lower()
+    if any(tok in haystack for tok in YOUTH_RESERVE_TOKENS):
+        return True
+    return fixture.home.name.lower().endswith(" b") or fixture.away.name.lower().endswith(" b")
+
+
+def _extract_issue_count(obj: object, attr_names: tuple[str, ...]) -> int:
+    for name in attr_names:
+        val = getattr(obj, name, None)
+        if isinstance(val, bool):
+            if val:
+                return 1
+        elif isinstance(val, int) and val > 0:
+            return val
+        elif isinstance(val, (list, tuple, set)) and len(val) > 0:
+            return len(val)
+    return 0
+
+
+def _has_flag(obj: object, attr_names: tuple[str, ...]) -> bool:
+    for name in attr_names:
+        val = getattr(obj, name, None)
+        if isinstance(val, bool) and val:
+            return True
+    return False
+
+
+def _availability_adjustments(fixture: Fixture) -> tuple[float, float, list[str]]:
+    """
+    Translates AIScout injury, fatigue, and rotation flags on Fixture / TeamMetrics
+    into deterministic attack/defense multipliers.
+    """
+    h = fixture.home
+    a = fixture.away
+    h_mult = 1.0
+    a_mult = 1.0
+    notes: list[str] = []
+
+    h_missing = min(
+        3,
+        _extract_issue_count(fixture, ("home_missing_key_players", "home_injuries", "home_absences"))
+        + _extract_issue_count(h, ("missing_key_players", "injuries", "absences")),
+    )
+    a_missing = min(
+        3,
+        _extract_issue_count(fixture, ("away_missing_key_players", "away_injuries", "away_absences"))
+        + _extract_issue_count(a, ("missing_key_players", "injuries", "absences")),
+    )
+
+    if h_missing > 0:
+        h_mult *= 0.94**h_missing
+        a_mult *= 1.0 + (0.04 * h_missing)
+        notes.append(f"Home -{h_missing} key player(s)")
+    if a_missing > 0:
+        a_mult *= 0.94**a_missing
+        h_mult *= 1.0 + (0.04 * a_missing)
+        notes.append(f"Away -{a_missing} key player(s)")
+
+    h_rest = getattr(fixture, "home_rest_days", None)
+    a_rest = getattr(fixture, "away_rest_days", None)
+    h_fatigued = _has_flag(fixture, ("home_fatigue", "home_congestion")) or _has_flag(
+        h, ("fatigue_flag", "is_fatigued")
+    ) or (isinstance(h_rest, int) and 0 <= h_rest < 3)
+    a_fatigued = _has_flag(fixture, ("away_fatigue", "away_congestion")) or _has_flag(
+        a, ("fatigue_flag", "is_fatigued")
+    ) or (isinstance(a_rest, int) and 0 <= a_rest < 3)
+
+    if h_fatigued:
+        h_mult *= 0.93
+        a_mult *= 1.05
+        notes.append("Home short rest/fatigue")
+    if a_fatigued:
+        a_mult *= 0.93
+        h_mult *= 1.05
+        notes.append("Away short rest/fatigue")
+
+    h_rot = _has_flag(fixture, ("home_rotation_risk",)) or _has_flag(h, ("rotation_risk",))
+    a_rot = _has_flag(fixture, ("away_rotation_risk",)) or _has_flag(a, ("rotation_risk",))
+    if h_rot:
+        h_mult *= 0.92
+        a_mult *= 1.06
+        notes.append("Home heavy rotation")
+    if a_rot:
+        a_mult *= 0.92
+        h_mult *= 1.06
+        notes.append("Away heavy rotation")
+
+    return max(0.72, h_mult), max(0.72, a_mult), notes
 
 def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
-    """Combines venue-split attack/defense rates, L5 goal volume, and form momentum."""
+    """Combines venue-split rates, L5 goal volume, form momentum, and AIScout availability."""
     h = fixture.home
     a = fixture.away
 
@@ -98,21 +205,31 @@ def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
     h_att_blend = 0.70 * h_att + 0.30 * h_recent_att
     a_att_blend = 0.70 * a_att + 0.30 * a_recent_att
 
-    raw_lam_h = (h_att_blend / LEAGUE_AVG_HOME_GOALS) * (a_def / LEAGUE_AVG_HOME_GOALS) * LEAGUE_AVG_HOME_GOALS
-    raw_lam_a = (a_att_blend / LEAGUE_AVG_AWAY_GOALS) * (h_def / LEAGUE_AVG_AWAY_GOALS) * LEAGUE_AVG_AWAY_GOALS
+    base_home = fixture.league_avg_home_goals or LEAGUE_AVG_HOME_GOALS
+    base_away = fixture.league_avg_away_goals or LEAGUE_AVG_AWAY_GOALS
+
+    raw_lam_h = (h_att_blend / base_home) * (a_def / base_home) * base_home
+    raw_lam_a = (a_att_blend / base_away) * (h_def / base_away) * base_away
 
     h_mom = _form_momentum_multiplier(h.last_5)
     a_mom = _form_momentum_multiplier(a.last_5)
     rank_edge = (a.rank - h.rank) / max(10, fixture.league_size)
+    h_avail_mult, a_avail_mult, _ = _availability_adjustments(fixture)
 
-    lam_h = raw_lam_h * h_mom * (1.0 + 0.14 * rank_edge)
-    lam_a = raw_lam_a * a_mom * (1.0 - 0.14 * rank_edge)
+    lam_h = raw_lam_h * h_mom * (1.0 + 0.14 * rank_edge) * h_avail_mult
+    lam_a = raw_lam_a * a_mom * (1.0 - 0.14 * rank_edge) * a_avail_mult
+
+    # Regress U23/reserve matchups 12% toward parity to reflect unpredictable senior drop-downs
+    if _is_youth_or_reserve_fixture(fixture):
+        mid = (lam_h + lam_a) / 2.0
+        lam_h = 0.88 * lam_h + 0.12 * mid
+        lam_a = 0.88 * lam_a + 0.12 * mid
 
     return round(max(0.25, min(lam_h, 3.60)), 3), round(max(0.20, min(lam_a, 3.20)), 3)
 
 
 def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
-    """Predicts exact match flow, scoreline distribution, and optimal market."""
+    """Predicts exact match flow, scoreline distribution, availability notes, and optimal market."""
     lam_h, lam_a = _estimate_lambdas(fixture)
     exp_total = round(lam_h + lam_a, 2)
 
@@ -121,15 +238,21 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
     for x in range(7):
         row: list[float] = []
         for y in range(7):
-            p = _poisson_pmf(x, lam_h) * _poisson_pmf(y, lam_a) * _dixon_coles_tau(x, y, lam_h, lam_a, DIXON_COLES_RHO)
+            p = (
+                _poisson_pmf(x, lam_h)
+                * _poisson_pmf(y, lam_a)
+                * _dixon_coles_tau(x, y, lam_h, lam_a, DIXON_COLES_RHO)
+            )
             row.append(p)
             norm += p
         matrix.append(row)
 
     p_home = p_draw = p_away = p_o15 = p_o25 = p_btts = 0.0
+    score_probs: list[tuple[float, str]] = []
     for x in range(7):
         for y in range(7):
             p = matrix[x][y] / norm
+            score_probs.append((p, f"{x}-{y}"))
             if x > y:
                 p_home += p
             elif x == y:
@@ -144,6 +267,9 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
             if x >= 1 and y >= 1:
                 p_btts += p
 
+    score_probs.sort(reverse=True)
+    top_scores_str = ", ".join(f"{sc} ({pr:.0%})" for pr, sc in score_probs[:3])
+
     p_1x = p_home + p_draw
     p_x2 = p_away + p_draw
     p_12 = p_home + p_away
@@ -151,9 +277,11 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
     is_derby = bool(getattr(fixture, "is_derby", False))
     h2h_draw_heavy = fixture.h2h_played >= 3 and fixture.h2h_draw_rate >= 0.45
     rank_gap = fixture.away.rank - fixture.home.rank
+    is_youth_reserve = _is_youth_or_reserve_fixture(fixture)
+    _, _, avail_notes = _availability_adjustments(fixture)
 
-    script: GameScript
-    rationale: str
+    script: GameScript = "CAGE_GRIND"
+    rationale: str = ""
     rec_market: Optional[str] = None
     rec_outcome: Optional[str] = None
     rec_spec: Optional[str] = None
@@ -167,41 +295,61 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
     elif exp_total < 2.05 and p_draw >= 0.30:
         script = "CAGE_GRIND"
         rationale = (
-            f"Low projected tempo ({exp_total} xG) and {p_draw:.0%} draw likelihood; high 0-0 / 1-0 risk."
+            f"Low projected tempo ({exp_total} Est. xG) and {p_draw:.0%} draw likelihood; high 0-0 / 1-0 risk."
         )
     elif (lam_h - lam_a) >= 0.70 and rank_gap >= 5 and p_1x >= 0.78:
         script = "HOME_SIEGE"
         rationale = (
-            f"Home territorial control ({lam_h} vs {lam_a} xG, +{rank_gap} rank edge); "
+            f"Home territorial control ({lam_h} vs {lam_a} Est. xG, +{rank_gap} rank edge); "
             f"1X holds {p_1x:.0%} probability."
         )
-        if p_home >= 0.68 and (lam_h - lam_a) >= 1.10:
+        # Step up to 1X2 when Home win >= 68% or 1X is so heavy (>= 89%) that DC prices < 1.15
+        if (p_home >= 0.68 and (lam_h - lam_a) >= 1.00 and not is_youth_reserve) or (
+            p_1x >= 0.89 and p_home >= 0.68 and not is_youth_reserve
+        ):
             rec_market, rec_outcome, rec_prob = "1X2 - 2UP", "Home", p_home
         else:
             rec_market, rec_outcome, rec_prob = "Double Chance", "Home or Draw", p_1x
     elif (lam_a - lam_h) >= 0.65 and (-rank_gap) >= 6 and p_x2 >= 0.76:
         script = "AWAY_CONTROL"
         rationale = (
-            f"Away tactical superiority ({lam_a} vs {lam_h} xG, +{-rank_gap} rank edge); "
+            f"Away tactical superiority ({lam_a} vs {lam_h} Est. xG, +{-rank_gap} rank edge); "
             f"X2 holds {p_x2:.0%} probability."
         )
-        rec_market, rec_outcome, rec_prob = "Double Chance", "Draw or Away", p_x2
+        if p_away >= 0.68 and (lam_a - lam_h) >= 1.05 and not is_youth_reserve:
+            rec_market, rec_outcome, rec_prob = "1X2 - 2UP", "Away", p_away
+        else:
+            rec_market, rec_outcome, rec_prob = "Double Chance", "Draw or Away", p_x2
     elif lam_h >= 1.15 and lam_a >= 1.10 and p_o15 >= 0.76:
         script = "OPEN_EXCHANGE"
-        rationale = (
-            f"Two-way attacking tempo ({lam_h} + {lam_a} = {exp_total} xG); "
-            f"Over 1.5 projects at {p_o15:.0%}."
-        )
-        rec_market, rec_outcome, rec_spec, rec_prob = "Over/Under", "Over 1.5", "total=1.5", p_o15
+        if p_o15 >= 0.87 and p_o25 >= 0.68:
+            rationale = (
+                f"High-tempo shoot-out ({lam_h} + {lam_a} = {exp_total} Est. xG); "
+                f"Over 1.5 is juiced ({p_o15:.0%}), stepping up to Over 2.5 ({p_o25:.0%})."
+            )
+            rec_market, rec_outcome, rec_spec, rec_prob = "Over/Under", "Over 2.5", "total=2.5", p_o25
+        else:
+            rationale = (
+                f"Two-way attacking tempo ({lam_h} + {lam_a} = {exp_total} Est. xG); "
+                f"Over 1.5 projects at {p_o15:.0%}."
+            )
+            rec_market, rec_outcome, rec_spec, rec_prob = "Over/Under", "Over 1.5", "total=1.5", p_o15
     elif p_o15 >= 0.78 and exp_total >= 2.45:
         script = "OPEN_EXCHANGE"
-        rationale = f"Asymmetric high goal volume ({exp_total} xG); Over 1.5 projects at {p_o15:.0%}."
-        rec_market, rec_outcome, rec_spec, rec_prob = "Over/Under", "Over 1.5", "total=1.5", p_o15
-    else:
-        script = "CAGE_GRIND"
-        rationale = (
-            f"Balanced matchup ({lam_h} vs {lam_a} xG) with no dominant edge across 1X2, DC, or O1.5."
-        )
+        if p_o15 >= 0.87 and p_o25 >= 0.68:
+            rationale = (
+                f"Asymmetric high goal volume ({exp_total} Est. xG); "
+                f"Over 1.5 is juiced ({p_o15:.0%}), stepping up to Over 2.5 ({p_o25:.0%})."
+            )
+            rec_market, rec_outcome, rec_spec, rec_prob = "Over/Under", "Over 2.5", "total=2.5", p_o25
+        else:
+            rationale = f"Asymmetric high goal volume ({exp_total} Est. xG); Over 1.5 projects at {p_o15:.0%}."
+            rec_market, rec_outcome, rec_spec, rec_prob = "Over/Under", "Over 1.5", "total=1.5", p_o15
+    
+    if is_youth_reserve:
+        rationale += " [Youth/Reserve Volatility — capped at DC/O1.5]"
+    if avail_notes:
+        rationale += f" [Availability: {', '.join(avail_notes)}]"
 
     confidence = round(min(99.0, max(0.0, (rec_prob - 0.50) * 200.0)), 1) if rec_market else 0.0
 
@@ -227,6 +375,7 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
         recommended_specifier=rec_spec,
         recommended_prob=round(rec_prob, 4),
         confidence_score=confidence,
+        top_scorelines=top_scores_str,
     )
 
 

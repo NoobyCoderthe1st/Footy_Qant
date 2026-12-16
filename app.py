@@ -162,45 +162,86 @@ def _render_audit_results(
                     "Match": f"{f.home.name} vs {f.away.name}",
                     "League": f.league,
                     "Ranks": "Manual" if is_manual else f"{f.home.rank} vs {f.away.rank}",
-                    "Match Flow": f"{flow.script} ({flow.lambda_home}–{flow.lambda_away} xG)",
+                    "Match Flow": f"{flow.script} ({flow.lambda_home}–{flow.lambda_away} Est. xG)",
+                    "Top Scorelines": flow.top_scorelines or "—",
                     "Market": sel.market,
                     "Pick": sel.outcome,
                     "Model Prob": f"{p_model:.0%}",
                     "Live Odds": str(sel.odds or "—"),
                     "Edge (EV)": f"{leg_ev:+.1%}",
+                    "Scout / Rationale": flow.script_rationale,
                 }
             )
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
-        if verdict.possible_today:
-            c_book, c_json = st.columns(2)
-            if c_book.button(
-                "Generate Football.com Booking Code",
-                type="primary",
-                key=f"{key_prefix}_book_btn",
-            ):
-                try:
-                    export_picks_json(chosen, "picks.json")
-                    code = book_audited_legs(chosen, save_history=True)
-                    st.session_state["last_booking_code"] = code
-                except Exception as exc:
-                    st.error(f"Booking error: {exc}")
-
-            if st.session_state["last_booking_code"]:
-                st.success(f"Live Booking Code: **{st.session_state['last_booking_code']}**")
-
-            with c_json.expander("Preview picks.json"):
-                st.code(
-                    json.dumps([leg.report.selection.to_booker_dict() for leg in chosen], indent=2),
-                    language="json",
+    chosen_ids = {leg.report.selection.fixture.fixture_id for leg in chosen}
+    extra_approved = [
+        leg for leg in approved if leg.report.selection.fixture.fixture_id not in chosen_ids
+    ]
+    if extra_approved:
+        with st.expander(f"Additional 24-Rule Approved Legs ({len(extra_approved)} Excluded by +EV / League Filter)"):
+            extra_rows = []
+            for leg in extra_approved:
+                sel = leg.report.selection
+                f = sel.fixture
+                flow = verdict.analyses.get(f.fixture_id) or analyze_match_flow(f)
+                p_model = _selection_model_prob(flow, sel)
+                leg_ev = (p_model * float(sel.odds) - 1.0) if sel.odds else 0.0
+                extra_rows.append(
+                    {
+                        "Match": f"{f.home.name} vs {f.away.name}",
+                        "League": f.league,
+                        "Market": sel.market,
+                        "Pick": sel.outcome,
+                        "Model Prob": f"{p_model:.0%}",
+                        "Live Odds": str(sel.odds or "—"),
+                        "Edge (EV)": f"{leg_ev:+.1%}",
+                    }
                 )
-        else:
-            st.info(
-                "Booking locked because today's slate fell below the 4.50x safe +EV floor. "
-                "Wait for a deeper slate rather than forcing low-edge legs."
+            st.dataframe(pd.DataFrame(extra_rows), use_container_width=True, hide_index=True)
+
+    bookable_legs = chosen if chosen else approved
+    if bookable_legs:
+        if not verdict.possible_today:
+            st.warning(
+                f"Sub-5.0x Slate Override: Selected legs compound to {verdict.total_odds}x "
+                "(below the 4.50x target floor), but Football.com booking code generation is unlocked."
+            )
+
+        include_all_approved = False
+        if chosen and extra_approved:
+            include_all_approved = st.checkbox(
+                f"Include all {len(approved)} 24-Rule approved legs in booking code (instead of {len(chosen)} +EV legs)",
+                value=False,
+                key=f"{key_prefix}_include_all",
+            )
+        legs_to_book = approved if include_all_approved else bookable_legs
+
+        c_book, c_json = st.columns(2)
+        if c_book.button(
+            f"Generate Football.com Booking Code ({len(legs_to_book)} Leg{'s' if len(legs_to_book) != 1 else ''})",
+            type="primary",
+            key=f"{key_prefix}_book_btn",
+        ):
+            try:
+                export_picks_json(legs_to_book, "picks.json")
+                code = book_audited_legs(legs_to_book, save_history=True)
+                st.session_state["last_booking_code"] = code
+            except Exception as exc:
+                st.error(f"Booking error: {exc}")
+
+        if st.session_state["last_booking_code"]:
+            st.success(f"Live Booking Code: **{st.session_state['last_booking_code']}**")
+
+        with c_json.expander("Preview picks.json"):
+            st.code(
+                json.dumps(
+                    [leg.report.selection.to_booker_dict() for leg in legs_to_book], indent=2
+                ),
+                language="json",
             )
     else:
-        st.warning("No +EV legs cleared the Dixon-Coles and 24-Rule filters.")
+        st.warning("No approved legs cleared the 24-Rule audit to generate a booking code.")
 
     with st.expander(f"Hostile Veto Log ({len(rejected)} Rejected Legs)"):
         if rejected:
@@ -222,7 +263,7 @@ def _render_audit_results(
                 )
             st.dataframe(pd.DataFrame(veto_rows), use_container_width=True, hide_index=True)
 
-
+            
 # --- SIDEBAR CONTROLS ---
 with st.sidebar:
     st.header("Slip Settings")
@@ -347,7 +388,7 @@ with tab_auto:
 
         except Exception as exc:
             st.error(f"Pipeline error: {exc}")
-            
+
     _render_audit_results(
         st.session_state["approved_legs"],
         st.session_state["rejected_legs"],
@@ -459,7 +500,7 @@ with tab_pm:
 
                 prog_bar.empty()
                 for k in list(st.session_state.keys()):
-                    if k.startswith(("pm_score_", "pm_status_", "pm_notes_")):
+                    if isinstance(k, str) and k.startswith(("pm_score_", "pm_status_", "pm_notes_")):
                         del st.session_state[k]
                 st.success("All saved slips updated with latest full-time scores.")
                 st.rerun()

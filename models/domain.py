@@ -73,6 +73,9 @@ class Fixture(BaseModel):
     h2h_underdog_wins_last_3: int = Field(ge=0, le=3, default=0)
     h2h_consecutive_no_draws: int = Field(ge=0, default=0)
 
+    league_avg_home_goals: Optional[float] = None
+    league_avg_away_goals: Optional[float] = None
+
     @computed_field
     @property
     def h2h_draw_rate(self) -> float:
@@ -148,6 +151,7 @@ class Pick(BaseModel):
     league: Optional[str] = None
     kickoff: Optional[str] = None
     rules_checked: list[str] = Field(default_factory=list)
+    event_id: Optional[str] = None
 
     @model_validator(mode="after")
     def require_specifier_for_totals(self) -> "Pick":

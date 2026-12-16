@@ -13,7 +13,8 @@
         "reasoning": "Home rank edge (7 vs 14).",
         "league": null,
         "kickoff": null,
-        "rules_checked": []
+        "rules_checked": [],
+        "event_id": null
       },
       {
         "home": "SL Benfica",
@@ -25,7 +26,8 @@
         "reasoning": "Balanced table ranks; targeting 2+ goals.",
         "league": null,
         "kickoff": null,
-        "rules_checked": []
+        "rules_checked": [],
+        "event_id": null
       },
       {
         "home": "Atalanta",
@@ -37,7 +39,8 @@
         "reasoning": "Balanced table ranks; targeting 2+ goals.",
         "league": null,
         "kickoff": null,
-        "rules_checked": []
+        "rules_checked": [],
+        "event_id": null
       },
       {
         "home": "Hull City",
@@ -49,7 +52,8 @@
         "reasoning": "Balanced table ranks; targeting 2+ goals.",
         "league": null,
         "kickoff": null,
-        "rules_checked": []
+        "rules_checked": [],
+        "event_id": null
       },
       {
         "home": "Espanyol",
@@ -61,7 +65,8 @@
         "reasoning": "Balanced table ranks; targeting 2+ goals.",
         "league": null,
         "kickoff": null,
-        "rules_checked": []
+        "rules_checked": [],
+        "event_id": null
       }
     ],
     "booking_code": "VS944D",
@@ -117,5 +122,83 @@
         "notes": "Awaiting FT score (or outside v4 leagues)."
       }
     ]
+  },
+  {
+    "id": "slip_4cfe5465",
+    "created_at": "2026-12-16T03:27:20.480275+00:00",
+    "picks": [
+      {
+        "home": "G Osaka",
+        "away": "Kashiwa",
+        "market": "Double Chance",
+        "outcome": "Draw or Away",
+        "specifier": null,
+        "est_odds": 1.29,
+        "reasoning": "Clear statistical edge.",
+        "league": "Japan - J.League",
+        "kickoff": "2026-12-16T10:00:00+00:00",
+        "rules_checked": [
+          "RULE_01",
+          "RULE_02",
+          "RULE_03",
+          "RULE_04",
+          "RULE_05",
+          "RULE_06",
+          "RULE_07",
+          "RULE_08",
+          "RULE_09",
+          "RULE_10",
+          "RULE_11",
+          "RULE_12",
+          "RULE_13",
+          "RULE_14",
+          "RULE_15",
+          "RULE_16",
+          "RULE_17",
+          "RULE_18",
+          "RULE_19",
+          "RULE_20",
+          "RULE_24"
+        ],
+        "event_id": null
+      },
+      {
+        "home": "Munich",
+        "away": "Barcelona",
+        "market": "Over/Under",
+        "outcome": "Over 2.5",
+        "specifier": "total=2.5",
+        "est_odds": 1.33,
+        "reasoning": "Clear statistical edge.",
+        "league": "International Clubs - UEFA Champions League, Women",
+        "kickoff": "2026-12-16T20:00:00+00:00",
+        "rules_checked": [
+          "RULE_01",
+          "RULE_02",
+          "RULE_03",
+          "RULE_04",
+          "RULE_05",
+          "RULE_06",
+          "RULE_07",
+          "RULE_08",
+          "RULE_09",
+          "RULE_10",
+          "RULE_11",
+          "RULE_12",
+          "RULE_13",
+          "RULE_14",
+          "RULE_15",
+          "RULE_16",
+          "RULE_17",
+          "RULE_18",
+          "RULE_19",
+          "RULE_20",
+          "RULE_24"
+        ],
+        "event_id": null
+      }
+    ],
+    "booking_code": "XZJSPB",
+    "audits": []
   }
 ]
