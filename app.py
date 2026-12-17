@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from booker.odds_auditor import AuditedLeg, run_hostile_audit
 from booker.sportradar_client import SportradarGismoClient, resolve_event_id
 from data.availability_client import FotMobAvailabilityClient
+from data.espn_fixture_client import ESPNFixtureClient
 from data.fetcher import FootballDataFetcher
 from data.storage import load_slips, update_slip_by_id
 from engine.ai_scout import AIScout
@@ -79,7 +80,7 @@ def _build_manual_selection(
     scout: Optional[AIScout] = None,
     avail_logs: Optional[dict[str, dict[str, str]]] = None,
 ) -> Selection:
-    """Enriches via football-data.org / Sportradar Gismo, then attaches FotMob & AIScout availability."""
+    """Enriches via football-data.org / Sportradar Gismo, then attaches ESPN/Sportradar & AIScout availability."""
     home_name = item["home"]
     away_name = item["away"]
     fixture: Optional[Fixture] = None
@@ -141,7 +142,7 @@ def _build_manual_selection(
             away=a_metrics,
         )
 
-    # 4. Deterministic FotMob/Sportradar availability + optional AIScout synthesis with telemetry
+    # 4. Deterministic ESPN/Sportradar availability + optional AIScout synthesis with telemetry
     fm_status = "Skipped"
     if avail_client is not None:
         try:
@@ -426,13 +427,13 @@ tab_auto, tab_json, tab_history, tab_pm = st.tabs(
 # --- TAB 1: FULL AUTO-SCOUT PIPELINE ---
 with tab_auto:
     st.caption(
-        "Pulls live 2026 fixtures, standings, and H2H from football-data.org (12 major competitions, "
-        "cached daily), enriches FotMob/Sportradar injuries & lineups, runs Dixon-Coles Match Flow + 24 Veteran Rules, "
-        "and audits live Football.com odds."
+        "Pulls live 2026 fixtures, standings, and H2H from football-data.org (12 major competitions), "
+        "Sportradar Gismo, and ESPN Soccer API, enriches ESPN/Sportradar injuries & lineups, "
+        "runs Dixon-Coles Match Flow + 24 Veteran Rules, and audits live Football.com odds."
     )
     c1, c2, c3 = st.columns(3)
     selected_date = c1.date_input("Match Date", value=date.today())
-    max_fixtures = c2.slider("Max Fixtures to Inspect", 5, 30, 15)
+    max_fixtures = c2.slider("Max Fixtures to Inspect", 5, 30, 20)
     use_ai_scout = c3.checkbox("Enable Gemini AI Scout (Injuries/Fatigue)", value=gemini_ready)
 
     if st.button("Run Full Pipeline", type="primary", key="auto_run_btn"):
@@ -449,7 +450,9 @@ with tab_auto:
             fixtures: list[Fixture] = []
             v4_count = 0
             sr_count = 0
+            espn_count = 0
             sr_warning: Optional[str] = None
+            espn_warning: Optional[str] = None
 
             with st.spinner(f"Scanning major leagues (football-data.org) for {date_str}..."):
                 try:
@@ -488,16 +491,42 @@ with tab_auto:
                     except Exception as exc:
                         sr_warning = str(exc)
 
+            if len(fixtures) < max_fixtures:
+                remaining = max_fixtures - len(fixtures)
+                before_espn = len(fixtures)
+                with st.spinner(f"Scanning global leagues (ESPN Soccer API) for {date_str}..."):
+                    try:
+                        espn_auto = ESPNFixtureClient()
+                        espn_fixtures = espn_auto.fetch_daily_fixtures(
+                            date_str, max_fixtures=remaining
+                        )
+                        espn_warning = espn_auto.last_discovery_error
+                        existing_pairs = {
+                            (f.home.name.lower().strip(), f.away.name.lower().strip())
+                            for f in fixtures
+                        }
+                        for fx in espn_fixtures:
+                            pair = (fx.home.name.lower().strip(), fx.away.name.lower().strip())
+                            if pair not in existing_pairs:
+                                fixtures.append(fx)
+                                existing_pairs.add(pair)
+                        espn_count = len(fixtures) - before_espn
+                    except Exception as exc:
+                        espn_warning = str(exc)
+
             st.caption(
-                f"Feed Scan ({date_str}): football-data.org = {v4_count} fixture(s) | "
-                f"Sportradar / Football.com = {sr_count} fixture(s)"
+                f"Feed Scan ({date_str}): football-data.org = {v4_count} | "
+                f"Sportradar = {sr_count} | ESPN = {espn_count} fixture(s)"
             )
-            if sr_warning and not fixtures:
-                st.warning(f"Discovery diagnostic: {sr_warning}")
+            if (sr_warning or espn_warning) and not fixtures:
+                st.warning(
+                    "Discovery diagnostic: "
+                    + " | ".join(w for w in (sr_warning, espn_warning) if w)
+                )
 
             if not fixtures:
                 st.info(
-                    f"No upcoming pre-match fixtures found across either feed for {date_str}. "
+                    f"No upcoming pre-match fixtures found across any feed for {date_str}. "
                     "Try another date or paste specific matches in Tab 2."
                 )
             else:
@@ -570,7 +599,7 @@ with tab_auto:
 with tab_json:
     st.caption(
         "Paste any picks.json array to pull live Football.com odds, enrich stats from football-data.org "
-        "or Sportradar Gismo, check FotMob/Sportradar availability, enforce Rules 12/13/21, and generate a booking code."
+        "or Sportradar Gismo, check ESPN/Sportradar availability, enforce Rules 12/13/21, and generate a booking code."
     )
     raw_json = st.text_area(
         "Paste picks.json array", height=240, placeholder='[{"home": "Atalanta", ...}]'
@@ -655,8 +684,8 @@ with tab_history:
 # --- TAB 4: AUTOMATED POST-MORTEM SCORER ---
 with tab_pm:
     st.caption(
-        "Fetches full-time scores from football-data.org (and Sportradar Gismo fallback) for your saved slips, "
-        "grades every leg WON/LOST/VOID, and tracks hit rates by market and rule."
+        "Fetches full-time scores from football-data.org (with Sportradar Gismo and ESPN Soccer API fallbacks) "
+        "for your saved slips, grades every leg WON/LOST/VOID, and tracks hit rates by market and rule."
     )
     slips = load_slips()
 
