@@ -2,8 +2,7 @@ import json
 import os
 from datetime import date, datetime, timezone
 from decimal import Decimal
-from difflib import SequenceMatcher
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
 
 import pandas as pd
 import streamlit as st
@@ -27,13 +26,13 @@ from engine.slip_builder import book_audited_legs, export_picks_json
 from models.domain import (
     AbsenceStatus,
     Fixture,
-    FormChar,
     LegAudit,
     PlayerAbsence,
     PlayerPosition,
     Selection,
-    TeamMetrics,
 )
+from utils.calibration import evaluate_market_disagreement, market_fair_prob_from_context
+from utils.team_registry import canonical_pair_key, team_similarity
 
 load_dotenv(override=False)
 
@@ -45,6 +44,7 @@ for key, default in {
     "rejected_legs": [],
     "last_booking_code": None,
     "availability_logs": {},
+    "calibration_snapshots": {},
 }.items():
     if key not in st.session_state:
         st.session_state[key] = default
@@ -79,26 +79,26 @@ def _build_manual_selection(
     avail_client: Optional[FotMobAvailabilityClient] = None,
     scout: Optional[AIScout] = None,
     avail_logs: Optional[dict[str, dict[str, str]]] = None,
-) -> Selection:
-    """Enriches via football-data.org / Sportradar Gismo, then attaches ESPN/Sportradar & AIScout availability."""
+    espn_fixtures_pool: Optional[list[Fixture]] = None,
+) -> Optional[Selection]:
+    """Enriches via football-data.org, Sportradar Gismo, or ESPN pool; returns None if unlisted."""
+    _ = (idx, now_utc)
     home_name = item["home"]
     away_name = item["away"]
     fixture: Optional[Fixture] = None
 
     # 1. Try football-data.org (12 major leagues)
     if fetcher is not None and raw_v4_matches:
-        target_h = home_name.lower().strip()
-        target_a = away_name.lower().strip()
         for raw in raw_v4_matches:
             h_obj = raw.get("homeTeam", {})
             a_obj = raw.get("awayTeam", {})
-            h_cands = [n.lower() for n in (h_obj.get("shortName"), h_obj.get("name")) if n]
-            a_cands = [n.lower() for n in (a_obj.get("shortName"), a_obj.get("name")) if n]
+            h_cands = [n for n in (h_obj.get("shortName"), h_obj.get("name")) if n]
+            a_cands = [n for n in (a_obj.get("shortName"), a_obj.get("name")) if n]
             if not h_cands or not a_cands:
                 continue
-            h_sim = max(SequenceMatcher(None, target_h, c).ratio() for c in h_cands)
-            a_sim = max(SequenceMatcher(None, target_a, c).ratio() for c in a_cands)
-            if (h_sim + a_sim) / 2 >= 0.65:
+            h_sim = max(team_similarity(home_name, c) for c in h_cands)
+            a_sim = max(team_similarity(away_name, c) for c in a_cands)
+            if h_sim >= 0.55 and a_sim >= 0.55 and (h_sim + a_sim) / 2 >= 0.65:
                 fixture = fetcher.build_fixture(raw, date_str)
                 break
 
@@ -114,33 +114,25 @@ def _build_manual_selection(
             except Exception:
                 fixture = None
 
-    # 3. Last-resort neutral metrics if fixture is unlisted on both feeds
+    # 2b. Fallback to ESPN fixture pool (Conference League, J.League, UWCL, etc.)
+    if fixture is None and espn_fixtures_pool:
+        best_fx: Optional[Fixture] = None
+        best_score = 0.0
+        for cand_fx in espn_fixtures_pool:
+            h_sim = team_similarity(home_name, cand_fx.home.name)
+            a_sim = team_similarity(away_name, cand_fx.away.name)
+            if h_sim < 0.55 or a_sim < 0.55:
+                continue
+            avg_sim = (h_sim + a_sim) / 2.0
+            if avg_sim > best_score:
+                best_score = avg_sim
+                best_fx = cand_fx
+        if best_fx is not None and best_score >= 0.65:
+            fixture = best_fx
+
+    # 3. Halt cleanly instead of fabricating rank=1 / W-W-W-W-W stats
     if fixture is None:
-        market = item["market"]
-        outcome = item["outcome"]
-        win_streak: list[FormChar] = ["W", "W", "W", "W", "W"]
-        neutral_form: list[FormChar] = ["W", "D", "W", "D", "W"]
-        weak_form: list[FormChar] = ["L", "D", "L", "W", "L"]
-
-        if market == "1X2 - 2UP" and outcome == "Home":
-            h_metrics = TeamMetrics(name=home_name, rank=1, last_5=win_streak)
-            a_metrics = TeamMetrics(name=away_name, rank=14, last_5=weak_form)
-        elif market == "1X2 - 2UP" and outcome == "Away":
-            h_metrics = TeamMetrics(name=home_name, rank=14, last_5=weak_form)
-            a_metrics = TeamMetrics(name=away_name, rank=1, last_5=win_streak)
-        else:
-            h_metrics = TeamMetrics(name=home_name, rank=6, last_5=neutral_form)
-            a_metrics = TeamMetrics(name=away_name, rank=10, last_5=neutral_form)
-
-        fixture = Fixture(
-            fixture_id=f"manual_{idx}",
-            league=item.get("league", "Manual Slate"),
-            league_tier=int(item.get("league_tier", 1)),
-            league_size=20,
-            kickoff=now_utc,
-            home=h_metrics,
-            away=a_metrics,
-        )
+        return None
 
     # 4. Deterministic ESPN/Sportradar availability + optional AIScout synthesis with telemetry
     fm_status = "Skipped"
@@ -265,17 +257,65 @@ def _render_audit_results(
         delta=f"{verdict.expected_value:+.1%} EV" if chosen else None,
     )
 
+    cal_snaps: dict[tuple[str, str], dict[str, Any]] = dict(
+        st.session_state.get("calibration_snapshots", {})
+    )
+
+    def _compute_leg_calibration(
+        leg: AuditedLeg,
+    ) -> tuple[Any, float, Optional[float], str, dict[str, Any]]:
+        sel = leg.report.selection
+        f = sel.fixture
+        flow = verdict.analyses.get(f.fixture_id) or analyze_match_flow(f)
+        p_model = max(0.0, min(1.0, float(_selection_model_prob(flow, sel))))
+        odds_f = float(sel.odds) if sel.odds and float(sel.odds) > 1.0 else None
+
+        p_mkt_fair, mkt_method = market_fair_prob_from_context(
+            sel.market_ctx, sel.market, sel.outcome, fallback_odds=sel.odds
+        )
+        lineup_conf = (
+            f.home.lineup_status == "CONFIRMED" and f.away.lineup_status == "CONFIRMED"
+        )
+        dis = evaluate_market_disagreement(
+            p_model, p_mkt_fair, odds_f, lineup_confirmed=lineup_conf
+        )
+        opening_val = (
+            float(sel.market_ctx.opening_odds)
+            if sel.market_ctx.opening_odds and float(sel.market_ctx.opening_odds) > 1.0
+            else odds_f
+        )
+        cal_snaps[canonical_pair_key(f.home.name, f.away.name)] = {
+            "model_prob": round(p_model, 4),
+            "market_fair_prob": (
+                round(max(0.0, min(1.0, p_mkt_fair)), 4)
+                if p_mkt_fair is not None
+                else None
+            ),
+            "opening_odds": opening_val,
+            "disagreement_flag": bool(dis["alarm"]),
+        }
+        return flow, p_model, p_mkt_fair, mkt_method, dis
+
     st.subheader("Proof-of-Work Table (Dixon-Coles Flow & +EV Audit)")
     if chosen:
         rows = []
+        alarms: list[str] = []
         for leg in chosen:
             sel = leg.report.selection
             f = sel.fixture
             is_manual = f.fixture_id.startswith("manual_")
-            flow = verdict.analyses.get(f.fixture_id) or analyze_match_flow(f)
-            p_model = _selection_model_prob(flow, sel)
-            leg_ev = (p_model * float(sel.odds) - 1.0) if sel.odds else 0.0
+            flow, p_model, p_mkt_fair, mkt_method, dis = _compute_leg_calibration(leg)
+            odds_f = float(sel.odds) if sel.odds and float(sel.odds) > 1.0 else None
+            leg_ev = (p_model * odds_f - 1.0) if odds_f else 0.0
 
+            if dis["alarm"]:
+                alarms.append(f"{f.home.name} vs {f.away.name}: {dis['alarm_label']}")
+
+            mkt_label = (
+                f"{p_mkt_fair:.0%}" + ("*" if mkt_method == "approx_margin" else "")
+                if p_mkt_fair is not None
+                else "—"
+            )
             rows.append(
                 {
                     "Match": f"{f.home.name} vs {f.away.name}",
@@ -288,12 +328,24 @@ def _render_audit_results(
                     "Market": sel.market,
                     "Pick": sel.outcome,
                     "Model Prob": f"{p_model:.0%}",
+                    "Mkt Fair": mkt_label,
+                    "Gap": f"{dis['gap']:+.1%}" if dis["gap"] is not None else "—",
                     "Live Odds": str(sel.odds or "—"),
                     "Edge (EV)": f"{leg_ev:+.1%}",
+                    "Blend EV": f"{dis['blended_ev']:+.1%}" if dis["blended_ev"] is not None else "—",
+                    "Alarm": dis["alarm_label"] or "OK",
                     "Scout / Rationale": flow.script_rationale,
                 }
             )
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.caption(
+            "* `Mkt Fair` marked with `*` uses an approximate 5.5% margin discount because only one side's odds were passed in `MarketContext`."
+        )
+        if alarms:
+            st.warning(
+                "Market Disagreement Alarm — inspect lineups, rotation, or motivation before booking: "
+                + " | ".join(alarms)
+            )
 
     if approved:
         with st.expander("Availability & AI Scout Diagnostics (Full Unclipped Logs)", expanded=True):
@@ -321,9 +373,14 @@ def _render_audit_results(
             for leg in extra_approved:
                 sel = leg.report.selection
                 f = sel.fixture
-                flow = verdict.analyses.get(f.fixture_id) or analyze_match_flow(f)
-                p_model = _selection_model_prob(flow, sel)
-                leg_ev = (p_model * float(sel.odds) - 1.0) if sel.odds else 0.0
+                flow, p_model, p_mkt_fair, mkt_method, dis = _compute_leg_calibration(leg)
+                odds_f = float(sel.odds) if sel.odds and float(sel.odds) > 1.0 else None
+                leg_ev = (p_model * odds_f - 1.0) if odds_f else 0.0
+                mkt_label = (
+                    f"{p_mkt_fair:.0%}" + ("*" if mkt_method == "approx_margin" else "")
+                    if p_mkt_fair is not None
+                    else "—"
+                )
                 extra_rows.append(
                     {
                         "Match": f"{f.home.name} vs {f.away.name}",
@@ -332,12 +389,20 @@ def _render_audit_results(
                         "Market": sel.market,
                         "Pick": sel.outcome,
                         "Model Prob": f"{p_model:.0%}",
+                        "Mkt Fair": mkt_label,
+                        "Gap": f"{dis['gap']:+.1%}" if dis["gap"] is not None else "—",
                         "Live Odds": str(sel.odds or "—"),
                         "Edge (EV)": f"{leg_ev:+.1%}",
+                        "Blend EV": (
+                            f"{dis['blended_ev']:+.1%}" if dis["blended_ev"] is not None else "—"
+                        ),
+                        "Alarm": dis["alarm_label"] or "OK",
                         "Scout / Rationale": flow.script_rationale,
                     }
                 )
             st.dataframe(pd.DataFrame(extra_rows), use_container_width=True, hide_index=True)
+
+    st.session_state["calibration_snapshots"] = cal_snaps
 
     bookable_legs = chosen if chosen else approved
     if bookable_legs:
@@ -366,6 +431,21 @@ def _render_audit_results(
                 export_picks_json(legs_to_book, "picks.json")
                 code = book_audited_legs(legs_to_book, save_history=True)
                 st.session_state["last_booking_code"] = code
+                try:
+                    snaps = st.session_state.get("calibration_snapshots", {})
+                    for s in reversed(load_slips()):
+                        if s.booking_code == code:
+                            updated_picks = []
+                            for p in s.picks:
+                                snap = snaps.get(canonical_pair_key(p.home, p.away))
+                                if snap:
+                                    updated_picks.append(p.model_copy(update=snap))
+                                else:
+                                    updated_picks.append(p)
+                            update_slip_by_id(s.id, s.model_copy(update={"picks": updated_picks}))
+                            break
+                except Exception:
+                    pass
             except Exception as exc:
                 st.error(f"Booking error: {exc}")
 
@@ -441,6 +521,7 @@ with tab_auto:
         st.session_state["approved_legs"] = []
         st.session_state["rejected_legs"] = []
         st.session_state["availability_logs"] = {}
+        st.session_state["calibration_snapshots"] = {}
         date_str = selected_date.isoformat()
         try:
             fetcher = FootballDataFetcher()
@@ -471,6 +552,10 @@ with tab_auto:
                 except Exception:
                     v4_count = 0
 
+            existing_pairs = {
+                canonical_pair_key(f.home.name, f.away.name) for f in fixtures
+            }
+
             if len(fixtures) < max_fixtures:
                 remaining = max_fixtures - len(fixtures)
                 with st.spinner(f"Scanning secondary leagues (Sportradar Gismo) for {date_str}..."):
@@ -478,12 +563,8 @@ with tab_auto:
                         sr_auto = SportradarGismoClient()
                         sr_fixtures = sr_auto.fetch_daily_fixtures(date_str, max_fixtures=remaining)
                         sr_warning = sr_auto.last_discovery_error
-                        existing_pairs = {
-                            (f.home.name.lower().strip(), f.away.name.lower().strip())
-                            for f in fixtures
-                        }
                         for fx in sr_fixtures:
-                            pair = (fx.home.name.lower().strip(), fx.away.name.lower().strip())
+                            pair = canonical_pair_key(fx.home.name, fx.away.name)
                             if pair not in existing_pairs:
                                 fixtures.append(fx)
                                 existing_pairs.add(pair)
@@ -501,12 +582,8 @@ with tab_auto:
                             date_str, max_fixtures=remaining
                         )
                         espn_warning = espn_auto.last_discovery_error
-                        existing_pairs = {
-                            (f.home.name.lower().strip(), f.away.name.lower().strip())
-                            for f in fixtures
-                        }
                         for fx in espn_fixtures:
-                            pair = (fx.home.name.lower().strip(), fx.away.name.lower().strip())
+                            pair = canonical_pair_key(fx.home.name, fx.away.name)
                             if pair not in existing_pairs:
                                 fixtures.append(fx)
                                 existing_pairs.add(pair)
@@ -598,8 +675,8 @@ with tab_auto:
 # --- TAB 2: PASTE JSON & LIVE HOSTILE AUDIT ---
 with tab_json:
     st.caption(
-        "Paste any picks.json array to pull live Football.com odds, enrich stats from football-data.org "
-        "or Sportradar Gismo, check ESPN/Sportradar availability, enforce Rules 12/13/21, and generate a booking code."
+        "Paste any picks.json array to pull live Football.com odds, enrich stats from football-data.org, "
+        "Sportradar Gismo, or ESPN Soccer API, check availability, enforce Rules 12/13/21, and generate a booking code."
     )
     raw_json = st.text_area(
         "Paste picks.json array", height=240, placeholder='[{"home": "Atalanta", ...}]'
@@ -611,6 +688,7 @@ with tab_json:
     if st.button("Run Live Odds Audit on JSON", type="primary", key="json_run_btn"):
         st.session_state["last_booking_code"] = None
         st.session_state["availability_logs"] = {}
+        st.session_state["calibration_snapshots"] = {}
         try:
             items = json.loads(raw_json)
             if not isinstance(items, list) or not items:
@@ -632,12 +710,20 @@ with tab_json:
             except Exception:
                 sr_client = None
 
+            espn_pool: list[Fixture] = []
+            try:
+                espn_pool = ESPNFixtureClient().fetch_daily_fixtures(today_str, max_fixtures=30)
+            except Exception:
+                espn_pool = []
+
             avail_client_json = FotMobAvailabilityClient()
             scout_json = AIScout() if use_ai_scout_json else None
             json_avail_logs: dict[str, dict[str, str]] = {}
 
-            selections = [
-                _build_manual_selection(
+            selections: list[Selection] = []
+            missing_items: list[dict] = []
+            for i, item in enumerate(items):
+                sel = _build_manual_selection(
                     item,
                     i,
                     now_utc,
@@ -648,15 +734,28 @@ with tab_json:
                     avail_client=avail_client_json,
                     scout=scout_json,
                     avail_logs=json_avail_logs,
+                    espn_fixtures_pool=espn_pool,
                 )
-                for i, item in enumerate(items)
-            ]
-            st.session_state["availability_logs"] = json_avail_logs
+                if sel is None:
+                    missing_items.append(item)
+                else:
+                    selections.append(sel)
 
-            with st.spinner(f"Pulling live Football.com odds for {len(selections)} legs..."):
-                approved, rejected = run_hostile_audit(selections, delay=delay_sec)
-                st.session_state["approved_legs"] = approved
-                st.session_state["rejected_legs"] = rejected
+            st.session_state["availability_logs"] = json_avail_logs
+            if missing_items:
+                st.warning(
+                    "DATA_MISSING — Halted (not audited, no fake stats invented): "
+                    + ", ".join(f"{m['home']} vs {m['away']}" for m in missing_items)
+                )
+
+            if selections:
+                with st.spinner(f"Pulling live Football.com odds for {len(selections)} legs..."):
+                    approved, rejected = run_hostile_audit(selections, delay=delay_sec)
+                    st.session_state["approved_legs"] = approved
+                    st.session_state["rejected_legs"] = rejected
+            else:
+                st.session_state["approved_legs"] = []
+                st.session_state["rejected_legs"] = []
         except Exception as exc:
             st.error(f"JSON Audit error: {exc}")
 
@@ -685,7 +784,7 @@ with tab_history:
 with tab_pm:
     st.caption(
         "Fetches full-time scores from football-data.org (with Sportradar Gismo and ESPN Soccer API fallbacks) "
-        "for your saved slips, grades every leg WON/LOST/VOID, and tracks hit rates by market and rule."
+        "for your saved slips, grades every leg WON/LOST/VOID, and tracks hit rates, calibration, and CLV."
     )
     slips = load_slips()
 
@@ -719,7 +818,9 @@ with tab_pm:
 
                 prog_bar.empty()
                 for k in list(st.session_state.keys()):
-                    if isinstance(k, str) and k.startswith(("pm_score_", "pm_status_", "pm_notes_")):
+                    if isinstance(k, str) and k.startswith(
+                        ("pm_score_", "pm_status_", "pm_notes_", "pm_mprob_", "pm_codds_", "pm_cfair_")
+                    ):
                         del st.session_state[k]
                 st.success("All saved slips updated with latest full-time scores.")
                 st.rerun()
@@ -734,6 +835,37 @@ with tab_pm:
         m3.metric("Legs Lost", stats["lost"])
         m4.metric("Pending", stats["pending"])
         m5.metric("Full Slips Won", f"{stats['slips_won']} / {stats['slips_settled']}")
+
+        cm1, cm2, cm3, cm4 = st.columns(4)
+        cm1.metric(
+            "Brier Score",
+            f"{stats['brier_score']:.4f}" if stats.get("brier_score") is not None else "—",
+            help="Lower is better (0.00 = perfect, 0.25 = coin-flip).",
+        )
+        cm2.metric(
+            "Log Loss",
+            f"{stats['log_loss']:.4f}" if stats.get("log_loss") is not None else "—",
+            help="Lower is better (0.693 = coin-flip).",
+        )
+        clv_label = (
+            f"{stats['clv_avg_pct']:+.2f}%"
+            if stats.get("clv_avg_pct") is not None
+            else "—"
+        )
+        cm3.metric(
+            f"Avg CLV ({stats.get('clv_count', 0)} legs)",
+            clv_label,
+            help=f"{stats.get('clv_fair_count', 0)} fair-prob CLV, remainder raw odds ratio.",
+        )
+        cm4.metric("Calibrated Legs (N)", stats.get("calibration_count", 0))
+
+        if stats.get("calibration_buckets"):
+            st.subheader("Probability Calibration (Reliability Table)")
+            st.dataframe(
+                pd.DataFrame(stats["calibration_buckets"]),
+                use_container_width=True,
+                hide_index=True,
+            )
 
         c_mkt, c_rule = st.columns(2)
         with c_mkt:
@@ -806,17 +938,54 @@ with tab_pm:
                     "Notes", value=chosen_audit.notes, key=f"pm_notes_{slip.id}_{sel_idx}"
                 )
 
+                ec1, ec2, ec3 = st.columns(3)
+                new_model_prob_str = ec1.text_input(
+                    "Model Prob (0-1, optional)",
+                    value="" if chosen_audit.model_prob is None else str(chosen_audit.model_prob),
+                    key=f"pm_mprob_{slip.id}_{sel_idx}",
+                )
+                new_close_odds_str = ec2.text_input(
+                    "Closing Odds (raw, optional)",
+                    value="" if chosen_audit.closing_odds is None else str(chosen_audit.closing_odds),
+                    key=f"pm_codds_{slip.id}_{sel_idx}",
+                )
+                new_close_fair_str = ec3.text_input(
+                    "Closing Fair Prob (0-1, optional)",
+                    value=""
+                    if chosen_audit.closing_fair_prob is None
+                    else str(chosen_audit.closing_fair_prob),
+                    key=f"pm_cfair_{slip.id}_{sel_idx}",
+                )
+
                 if st.button("Save Leg Audit", key=f"pm_save_{slip.id}_{sel_idx}"):
-                    audits[sel_idx] = LegAudit(
-                        home=chosen_audit.home,
-                        away=chosen_audit.away,
-                        market=chosen_audit.market,
-                        outcome=chosen_audit.outcome,
-                        final_score=new_score,
-                        status=new_status,
-                        rule_tag=new_tag,
-                        notes=new_notes,
-                    )
-                    update_slip_by_id(slip.id, slip.model_copy(update={"audits": audits}))
-                    st.success("Leg audit saved.")
-                    st.rerun()
+                    try:
+                        parsed_mp = (
+                            float(new_model_prob_str) if new_model_prob_str.strip() else None
+                        )
+                        parsed_co = (
+                            float(new_close_odds_str) if new_close_odds_str.strip() else None
+                        )
+                        parsed_cf = (
+                            float(new_close_fair_str) if new_close_fair_str.strip() else None
+                        )
+                        updated_audit = LegAudit(
+                            home=chosen_audit.home,
+                            away=chosen_audit.away,
+                            market=chosen_audit.market,
+                            outcome=chosen_audit.outcome,
+                            final_score=new_score,
+                            status=new_status,
+                            rule_tag=new_tag,
+                            notes=new_notes,
+                            model_prob=parsed_mp,
+                            market_fair_prob=chosen_audit.market_fair_prob,
+                            closing_odds=parsed_co,
+                            closing_fair_prob=parsed_cf,
+                        )
+                    except Exception as exc:
+                        st.error(f"Invalid audit value: {exc}")
+                    else:
+                        audits[sel_idx] = updated_audit
+                        update_slip_by_id(slip.id, slip.model_copy(update={"audits": audits}))
+                        st.success("Leg audit saved.")
+                        st.rerun()

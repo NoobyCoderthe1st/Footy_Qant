@@ -1,0 +1,1 @@
+"""Shared utilities for canonical team identity and probability calibration."""

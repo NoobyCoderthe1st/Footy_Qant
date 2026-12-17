@@ -17,6 +17,14 @@ from data.availability_client import (
 from data.cache import get_cached, set_cached
 from data.fetcher import FootballDataFetcher
 from models.domain import LegAudit, Pick, Slip
+from utils.calibration import (
+    brier_score,
+    build_calibration_table,
+    compute_clv,
+    log_loss,
+)
+from utils.team_registry import normalize_team_name, team_similarity
+
 
 GradeStatus = Literal["WON", "LOST", "VOID"]
 
@@ -26,10 +34,7 @@ _EXTRA_TIME_RE = re.compile(r"\b(AET|PEN)\b", re.IGNORECASE)
 
 
 def _normalize_team(name: str) -> str:
-    text = name.lower().strip()
-    text = re.sub(r"\butd\b", "united", text)
-    text = re.sub(r"\b(fc|afc|sc|cf|fk|ac|as|rcd|sl|ud|cd|ca|de|club)\b", "", text)
-    return " ".join(text.split())
+    return normalize_team_name(name)
 
 
 def _extract_goal_line(pick: Pick) -> float:
@@ -115,8 +120,10 @@ def match_pick_to_finished_game(
         if not h_names or not a_names:
             continue
 
-        h_score = max(SequenceMatcher(None, target_h, _normalize_team(n)).ratio() for n in h_names)
-        a_score = max(SequenceMatcher(None, target_a, _normalize_team(n)).ratio() for n in a_names)
+        h_score = max(team_similarity(pick.home, n) for n in h_names)
+        a_score = max(team_similarity(pick.away, n) for n in a_names)
+        if h_score < 0.55 or a_score < 0.55:
+            continue
         avg_score = (h_score + a_score) / 2
 
         if avg_score > best_score:
@@ -354,6 +361,12 @@ def _build_audit_entry(
         kwargs["specifier"] = pick.specifier
     if "event_id" in LegAudit.model_fields:
         kwargs["event_id"] = event_id or getattr(pick, "event_id", None)
+    for field_name in ("model_prob", "market_fair_prob", "closing_odds", "closing_fair_prob"):
+        if field_name in LegAudit.model_fields:
+            prior_val = getattr(prior, field_name, None) if prior else None
+            pick_val = getattr(pick, field_name, None)
+            kwargs[field_name] = prior_val if prior_val is not None else pick_val
+
     return LegAudit(**kwargs)
 
 
@@ -537,13 +550,18 @@ def score_slip(
 
 
 def compute_post_mortem_stats(slips: list[Slip]) -> dict[str, Any]:
-    """Aggregates overall leg hit rate, slip win rate, market hit rate, and rule hit rate."""
+    """Aggregates hit rates alongside Brier Score, Log Loss, calibration buckets, and CLV."""
     won = lost = void = pending = 0
     slips_settled = slips_won = 0
 
     market_counts: dict[str, dict[str, int]] = defaultdict(lambda: {"won": 0, "lost": 0})
     rule_counts: dict[str, dict[str, int]] = defaultdict(lambda: {"won": 0, "lost": 0})
     failure_tags: dict[str, int] = defaultdict(int)
+    cal_obs: list[tuple[float, int]] = []
+    brier_vals: list[float] = []
+    logloss_vals: list[float] = []
+    clv_vals: list[float] = []
+    clv_fair_count = 0
 
     for slip in slips:
         if not slip.audits:
@@ -558,15 +576,47 @@ def compute_post_mortem_stats(slips: list[Slip]) -> dict[str, Any]:
             pick = pick_by_pair.get((audit.home.lower(), audit.away.lower()))
             market_label = audit.market or (pick.market if pick else "Unknown")
 
+            p_model = (
+                audit.model_prob
+                if audit.model_prob is not None
+                else (pick.model_prob if pick else None)
+            )
+            c_fair = (
+                audit.closing_fair_prob
+                if audit.closing_fair_prob is not None
+                else (pick.closing_fair_prob if pick else None)
+            )
+            c_raw = (
+                audit.closing_odds
+                if audit.closing_odds is not None
+                else (pick.closing_odds if pick else None)
+            )
+            pick_odds = pick.est_odds if pick and pick.est_odds > 1.0 else None
+
+            if audit.status in ("WON", "LOST", "VOID"):
+                clv_val, is_fair = compute_clv(pick_odds, c_fair, c_raw)
+                if clv_val is not None:
+                    clv_vals.append(clv_val)
+                    if is_fair:
+                        clv_fair_count += 1
+
             if audit.status == "WON":
                 won += 1
                 market_counts[market_label]["won"] += 1
+                if p_model is not None:
+                    cal_obs.append((p_model, 1))
+                    brier_vals.append(brier_score(p_model, 1))
+                    logloss_vals.append(log_loss(p_model, 1))
                 if pick:
                     for rule_id in pick.rules_checked:
                         rule_counts[rule_id]["won"] += 1
             elif audit.status == "LOST":
                 lost += 1
                 market_counts[market_label]["lost"] += 1
+                if p_model is not None:
+                    cal_obs.append((p_model, 0))
+                    brier_vals.append(brier_score(p_model, 0))
+                    logloss_vals.append(log_loss(p_model, 0))
                 if pick:
                     for rule_id in pick.rules_checked:
                         rule_counts[rule_id]["lost"] += 1
@@ -587,31 +637,31 @@ def compute_post_mortem_stats(slips: list[Slip]) -> dict[str, Any]:
     settled = won + lost
     overall_rate = round((won / settled) * 100, 1) if settled else 0.0
 
-    market_rows = []
-    for market_name, c in sorted(market_counts.items()):
-        m_settled = c["won"] + c["lost"]
-        market_rows.append(
-            {
-                "Market": market_name,
-                "Settled": m_settled,
-                "Won": c["won"],
-                "Lost": c["lost"],
-                "Hit Rate %": round((c["won"] / m_settled) * 100, 1) if m_settled else 0.0,
-            }
-        )
+    market_rows = [
+        {
+            "Market": market_name,
+            "Settled": c["won"] + c["lost"],
+            "Won": c["won"],
+            "Lost": c["lost"],
+            "Hit Rate %": round((c["won"] / (c["won"] + c["lost"])) * 100, 1)
+            if (c["won"] + c["lost"])
+            else 0.0,
+        }
+        for market_name, c in sorted(market_counts.items())
+    ]
 
-    rule_rows = []
-    for rule_id, c in sorted(rule_counts.items()):
-        r_settled = c["won"] + c["lost"]
-        rule_rows.append(
-            {
-                "Rule": rule_id,
-                "Settled": r_settled,
-                "Won": c["won"],
-                "Lost": c["lost"],
-                "Hit Rate %": round((c["won"] / r_settled) * 100, 1) if r_settled else 0.0,
-            }
-        )
+    rule_rows = [
+        {
+            "Rule": rule_id,
+            "Settled": c["won"] + c["lost"],
+            "Won": c["won"],
+            "Lost": c["lost"],
+            "Hit Rate %": round((c["won"] / (c["won"] + c["lost"])) * 100, 1)
+            if (c["won"] + c["lost"])
+            else 0.0,
+        }
+        for rule_id, c in sorted(rule_counts.items())
+    ]
 
     failure_rows = [
         {"Post-Mortem Rule Tag": tag, "Losses": count}
@@ -630,4 +680,11 @@ def compute_post_mortem_stats(slips: list[Slip]) -> dict[str, Any]:
         "by_market": market_rows,
         "by_rule": rule_rows,
         "failure_tags": failure_rows,
+        "brier_score": round(sum(brier_vals) / len(brier_vals), 4) if brier_vals else None,
+        "log_loss": round(sum(logloss_vals) / len(logloss_vals), 4) if logloss_vals else None,
+        "calibration_count": len(cal_obs),
+        "calibration_buckets": build_calibration_table(cal_obs),
+        "clv_avg_pct": round((sum(clv_vals) / len(clv_vals)) * 100.0, 2) if clv_vals else None,
+        "clv_count": len(clv_vals),
+        "clv_fair_count": clv_fair_count,
     }

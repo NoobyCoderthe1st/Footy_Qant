@@ -1,10 +1,16 @@
+import gzip
+import json
 import os
 import re
+import time
 import unicodedata
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 from typing import Any, Optional
 
+from utils.team_registry import normalize_team_name, team_similarity
 from curl_cffi import requests as cffi_requests
 
 from data.cache import get_cached, set_cached
@@ -23,6 +29,14 @@ SPORTRADAR_TIMELINE_URL = (
     "https://stats.fn.sportradar.com/common/en/Etc:UTC/gismo/match_timeline"
 )
 
+_SHARED_FX_CACHE_SLUGS: tuple[str, ...] = (
+    "uefa.europa.conf",
+    "uefa.europa",
+    "uefa.champions",
+    "uefa.wchampions",
+    "all",
+)
+
 _NOISE_TOKENS = re.compile(
     r"\b(fc|cf|sc|ac|afc|bfc|sfc|fk|sk|bk|if|ik|cd|ca|ud|sd|rc|rcd|as|us|ss|vfl|vfb|tsv|fsv|sv|kv|krc|club|united|city|sporting|athletic|atletico|women|w)\b",
     re.IGNORECASE,
@@ -37,31 +51,17 @@ def _as_list(val: Any) -> list[Any]:
     return val if isinstance(val, list) else []
 
 
+def _short_err(err: str, limit: int = 110) -> str:
+    cleaned = err.split(" See https://curl.se/")[0].strip()
+    return cleaned if len(cleaned) <= limit else f"{cleaned[:limit]}..."
+
+
 def _clean_team_name(name: str) -> str:
-    deaccented = "".join(
-        ch for ch in unicodedata.normalize("NFKD", name) if not unicodedata.combining(ch)
-    )
-    cleaned = re.sub(r"[^a-z0-9\s]", " ", deaccented.lower())
-    cleaned = _NOISE_TOKENS.sub(" ", cleaned)
-    return " ".join(cleaned.split())
+    return normalize_team_name(name)
 
 
 def _team_similarity(a: str, b: str) -> float:
-    if not a or not b:
-        return 0.0
-    if a == b:
-        return 1.0
-    if a in b or b in a:
-        return 0.90
-
-    toks_a = a.split()
-    toks_b = b.split()
-    if len(toks_a) >= 2 and len(toks_b) >= 2 and toks_a[-1] == toks_b[-1]:
-        if toks_a[0][0] == toks_b[0][0] and (len(toks_a[0]) == 1 or len(toks_b[0]) == 1):
-            return 0.92
-
-    return SequenceMatcher(None, a, b).ratio()
-
+    return team_similarity(a, b)
 
 def _map_position(raw_pos: Any) -> PlayerPosition:
     text = str(raw_pos or "").strip().lower()
@@ -85,10 +85,86 @@ def _map_absence_status(raw_type: Any, reason_text: str) -> AbsenceStatus:
     return "OUT"
 
 
+def _parse_espn_events_index(raw_events: list[Any], fallback_slug: str = "all") -> list[dict[str, str]]:
+    index: list[dict[str, str]] = []
+    for ev in raw_events:
+        ev_dict = _as_dict(ev)
+        ev_id = str(ev_dict.get("id") or "").strip()
+        comps = _as_list(ev_dict.get("competitions"))
+        if not ev_id or not comps:
+            continue
+        comp0 = _as_dict(comps[0])
+        competitors = _as_list(comp0.get("competitors"))
+        if len(competitors) < 2:
+            continue
+
+        home_name = away_name = home_id = away_id = ""
+        for c in competitors:
+            c_dict = _as_dict(c)
+            t_obj = _as_dict(c_dict.get("team"))
+            t_name = str(
+                t_obj.get("displayName")
+                or t_obj.get("shortDisplayName")
+                or t_obj.get("name")
+                or ""
+            ).strip()
+            t_id = str(t_obj.get("id") or "").strip()
+            if c_dict.get("homeAway") == "home":
+                home_name, home_id = t_name, t_id
+            elif c_dict.get("homeAway") == "away":
+                away_name, away_id = t_name, t_id
+
+        lg_obj = _as_dict(ev_dict.get("league"))
+        lg_slug = str(lg_obj.get("slug") or fallback_slug or "all").strip()
+        if home_name and away_name:
+            index.append(
+                {
+                    "event_id": ev_id,
+                    "home": home_name,
+                    "away": away_name,
+                    "home_id": home_id,
+                    "away_id": away_id,
+                    "league_slug": lg_slug,
+                }
+            )
+    return index
+
+
+def _extract_event_meta_from_summary(summary: dict[str, Any]) -> dict[str, str]:
+    header = _as_dict(summary.get("header"))
+    hdr_league = _as_dict(header.get("league"))
+    league_slug = str(hdr_league.get("slug") or "all").strip()
+
+    home_id = away_id = ""
+    for r_block in _as_list(summary.get("rosters")):
+        r_dict = _as_dict(r_block)
+        side = str(r_dict.get("homeAway") or "").strip().lower()
+        t_id = str(_as_dict(r_dict.get("team")).get("id") or "").strip()
+        if side == "home" and t_id:
+            home_id = t_id
+        elif side == "away" and t_id:
+            away_id = t_id
+
+    if not home_id or not away_id:
+        comps = _as_list(header.get("competitions"))
+        comp0 = _as_dict(comps[0]) if comps else {}
+        for c in _as_list(comp0.get("competitors")):
+            c_dict = _as_dict(c)
+            side = str(c_dict.get("homeAway") or "").strip().lower()
+            t_id = str(_as_dict(c_dict.get("team")).get("id") or "").strip()
+            if side == "home" and t_id and not home_id:
+                home_id = t_id
+            elif side == "away" and t_id and not away_id:
+                away_id = t_id
+
+    return {"home_id": home_id, "away_id": away_id, "league_slug": league_slug}
+
+
 class AvailabilityClient:
     """
     Fetches structured pre-match injury/suspension lists and T-60m confirmed starting XIs
-    from ESPN's public Soccer API with Sportradar Gismo fallback.
+    from ESPN's public Soccer API (with cached espn:<id> fast-path & OS-DNS fallback)
+    and Sportradar Gismo fallback.
     """
 
     def __init__(self) -> None:
@@ -97,10 +173,73 @@ class AvailabilityClient:
         self._espn_slate_cache: dict[str, list[dict[str, str]]] = {}
         self._espn_summary_cache: dict[str, dict[str, Any]] = {}
         self._espn_team_inj_cache: dict[str, list[PlayerAbsence]] = {}
+        self._scoreboard_net_failures: int = 0
+        self._last_team_inj_error: Optional[str] = None
         self.last_error: Optional[str] = None
         self.last_status: str = "Not run"
 
+    def _get_json(
+        self,
+        url: str,
+        params: Optional[dict[str, Any]] = None,
+        timeout: int = 6,
+    ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        """Tries curl_cffi (with 1 retry), then falls back to stdlib urllib (OS DNS resolver)."""
+        last_exc: Optional[str] = None
+        for attempt in range(2):
+            try:
+                resp = self.session.get(
+                    url,
+                    params=params,
+                    headers=self.headers,
+                    timeout=timeout,
+                )
+                if resp.status_code != 200:
+                    return None, f"HTTP {resp.status_code}"
+                return _as_dict(resp.json()), None
+            except Exception as exc:
+                last_exc = _short_err(str(exc))
+                if attempt == 0:
+                    time.sleep(0.3)
+
+        # Fallback to OS DNS via stdlib urllib when curl_cffi fails DNS resolution
+        try:
+            full_url = f"{url}?{urllib.parse.urlencode(params)}" if params else url
+            req = urllib.request.Request(
+                full_url,
+                headers={
+                    "Accept": "application/json",
+                    "User-Agent": "Mozilla/5.0",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=timeout) as u_resp:
+                if u_resp.status != 200:
+                    return None, f"HTTP {u_resp.status}"
+                raw_bytes = u_resp.read()
+                if str(u_resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                    raw_bytes = gzip.decompress(raw_bytes)
+                return _as_dict(json.loads(raw_bytes.decode("utf-8"))), None
+        except Exception as exc:
+            return None, _short_err(f"{exc} (after {last_exc})" if last_exc else str(exc))
+
+    def _load_shared_fx_cache(self, date_str: str) -> list[dict[str, str]]:
+        """Reuses raw scoreboard caches written by ESPNFixtureClient to avoid extra DNS lookups."""
+        compact = date_str.replace("-", "")
+        merged: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
+        for slug in _SHARED_FX_CACHE_SLUGS:
+            raw_cached = get_cached(date_str, f"espn_fx_sb_{slug}_{compact}")
+            if not isinstance(raw_cached, list) or not raw_cached:
+                continue
+            for item in _parse_espn_events_index(raw_cached, fallback_slug=slug):
+                eid = item["event_id"]
+                if eid not in seen_ids:
+                    seen_ids.add(eid)
+                    merged.append(item)
+        return merged
+
     def fetch_espn_scoreboard(self, date_str: str) -> list[dict[str, str]]:
+        self.last_error = None
         if date_str in self._espn_slate_cache:
             return self._espn_slate_cache[date_str]
 
@@ -112,68 +251,26 @@ class AvailabilityClient:
             self._espn_slate_cache[date_str] = cleaned
             return cleaned
 
-        try:
-            resp = self.session.get(
-                ESPN_SCOREBOARD_URL,
-                params={"dates": compact},
-                headers=self.headers,
-                timeout=6,
-            )
-            if resp.status_code != 200:
-                self.last_error = f"ESPN scoreboard HTTP {resp.status_code}"
-                self._espn_slate_cache[date_str] = []
-                return []
-            payload = _as_dict(resp.json())
-        except Exception as exc:
-            self.last_error = f"ESPN scoreboard error: {exc}"
-            self._espn_slate_cache[date_str] = []
+        shared = self._load_shared_fx_cache(date_str)
+        if shared:
+            self._espn_slate_cache[date_str] = shared
+            return shared
+
+        if self._scoreboard_net_failures >= 2:
+            self.last_error = "ESPN scoreboard skipped after repeated network/DNS failures"
             return []
 
-        index: list[dict[str, str]] = []
-        for ev in _as_list(payload.get("events")):
-            ev_dict = _as_dict(ev)
-            ev_id = str(ev_dict.get("id") or "").strip()
-            comps = _as_list(ev_dict.get("competitions"))
-            if not ev_id or not comps:
-                continue
-            comp0 = _as_dict(comps[0])
-            competitors = _as_list(comp0.get("competitors"))
-            if len(competitors) < 2:
-                continue
+        payload, err = self._get_json(ESPN_SCOREBOARD_URL, params={"dates": compact}, timeout=6)
+        if err or payload is None:
+            self._scoreboard_net_failures += 1
+            self.last_error = f"ESPN scoreboard error: {err or 'empty response'}"
+            return []
 
-            home_name = away_name = home_id = away_id = ""
-            for c in competitors:
-                c_dict = _as_dict(c)
-                t_obj = _as_dict(c_dict.get("team"))
-                t_name = str(
-                    t_obj.get("displayName")
-                    or t_obj.get("shortDisplayName")
-                    or t_obj.get("name")
-                    or ""
-                ).strip()
-                t_id = str(t_obj.get("id") or "").strip()
-                if c_dict.get("homeAway") == "home":
-                    home_name, home_id = t_name, t_id
-                elif c_dict.get("homeAway") == "away":
-                    away_name, away_id = t_name, t_id
-
-            lg_obj = _as_dict(ev_dict.get("league"))
-            lg_slug = str(lg_obj.get("slug") or "all").strip()
-            if home_name and away_name:
-                index.append(
-                    {
-                        "event_id": ev_id,
-                        "home": home_name,
-                        "away": away_name,
-                        "home_id": home_id,
-                        "away_id": away_id,
-                        "league_slug": lg_slug,
-                    }
-                )
-
+        index = _parse_espn_events_index(_as_list(payload.get("events")))
         if index:
+            self._scoreboard_net_failures = 0
             set_cached(date_str, cache_key, index)
-        self._espn_slate_cache[date_str] = index
+            self._espn_slate_cache[date_str] = index
         return index
 
     def resolve_espn_event(self, home: str, away: str, date_str: str) -> Optional[dict[str, str]]:
@@ -211,30 +308,28 @@ class AvailabilityClient:
             return self._espn_summary_cache[event_id]
 
         cache_key = f"espn_summary_{event_id}"
-        if not force_refresh:
-            cached = get_cached(date_str, cache_key)
-            if isinstance(cached, dict) and cached:
-                self._espn_summary_cache[event_id] = cached
-                return cached
+        cached = get_cached(date_str, cache_key)
+        stale_cached = cached if isinstance(cached, dict) and cached else {}
+        if not force_refresh and stale_cached:
+            self._espn_summary_cache[event_id] = stale_cached
+            return stale_cached
 
         slug = league_slug if league_slug and league_slug != "None" else "all"
-        try:
-            resp = self.session.get(
-                f"{ESPN_SUMMARY_BASE}/{slug}/summary",
-                params={"event": event_id},
-                headers=self.headers,
-                timeout=6,
-            )
-            if resp.status_code != 200:
-                self.last_error = f"ESPN summary HTTP {resp.status_code}"
-                return {}
-            payload = _as_dict(resp.json())
-            if payload:
-                set_cached(date_str, cache_key, payload)
-                self._espn_summary_cache[event_id] = payload
-                return payload
-        except Exception as exc:
-            self.last_error = f"ESPN summary error: {exc}"
+        payload, err = self._get_json(
+            f"{ESPN_SUMMARY_BASE}/{slug}/summary",
+            params={"event": event_id},
+            timeout=6,
+        )
+        if payload:
+            set_cached(date_str, cache_key, payload)
+            self._espn_summary_cache[event_id] = payload
+            return payload
+
+        if err:
+            self.last_error = f"ESPN summary error: {err}"
+        if stale_cached:
+            self._espn_summary_cache[event_id] = stale_cached
+            return stale_cached
         return {}
 
     def _fetch_espn_team_injuries(
@@ -255,20 +350,17 @@ class AvailabilityClient:
             self._espn_team_inj_cache[cache_key] = parsed_cached
             return parsed_cached
 
-        absences: list[PlayerAbsence] = []
-        try:
-            resp = self.session.get(
-                f"{ESPN_SUMMARY_BASE}/{league_slug}/teams/{team_id}/injuries",
-                headers=self.headers,
-                timeout=5,
-            )
-            if resp.status_code == 200:
-                data = _as_dict(resp.json())
-                raw_inj = _as_list(data.get("injuries"))
-                absences = self._parse_espn_injury_items(raw_inj)
-        except Exception:
-            pass
+        data, err = self._get_json(
+            f"{ESPN_SUMMARY_BASE}/{league_slug}/teams/{team_id}/injuries",
+            timeout=5,
+        )
+        if err or data is None:
+            # Do not cache empty lists on network/DNS errors
+            if err and err != "HTTP 404":
+                self._last_team_inj_error = err
+            return []
 
+        absences = self._parse_espn_injury_items(_as_list(data.get("injuries")))
         set_cached(date_str, cache_key, [a.model_dump() for a in absences])
         self._espn_team_inj_cache[cache_key] = absences
         return absences
@@ -491,53 +583,83 @@ class AvailabilityClient:
         return fixture.model_copy(update={"home": updated_home, "away": updated_away})
 
     def enrich_fixture_availability(self, fixture: Fixture, date_str: str) -> Fixture:
+        self.last_error = None
+        self._last_team_inj_error = None
         mins_to_ko = (fixture.kickoff - datetime.now(timezone.utc)).total_seconds() / 60.0
         force_refresh = 0 <= mins_to_ko <= 75
 
-        matched_event = self.resolve_espn_event(fixture.home.name, fixture.away.name, date_str)
-        if matched_event:
-            ev_id = matched_event["event_id"]
-            lg_slug = matched_event.get("league_slug", "all")
-            summary = self.fetch_espn_summary(ev_id, lg_slug, date_str, force_refresh=force_refresh)
-            if summary:
-                h_abs, h_status, h_count, a_abs, a_status, a_count = self.parse_espn_summary(
-                    summary,
-                    matched_event.get("home_id", ""),
-                    matched_event.get("away_id", ""),
-                    lg_slug,
-                    date_str,
-                )
-                total_out = len(h_abs) + len(a_abs)
-                self.last_status = f"ESPN #{ev_id}: {total_out} out ({h_status}/{a_status})"
+        ev_id = ""
+        lg_slug = "all"
+        home_id = ""
+        away_id = ""
+        summary: dict[str, Any] = {}
 
-                if h_abs or a_abs or h_status != "UNCONFIRMED" or a_status != "UNCONFIRMED":
-                    updated_home = TeamMetrics.model_validate(
-                        {
-                            **fixture.home.model_dump(),
-                            "absences": [p.model_dump() for p in h_abs],
-                            "lineup_status": h_status,
-                            "confirmed_starters_count": h_count,
-                        }
-                    )
-                    updated_away = TeamMetrics.model_validate(
-                        {
-                            **fixture.away.model_dump(),
-                            "absences": [p.model_dump() for p in a_abs],
-                            "lineup_status": a_status,
-                            "confirmed_starters_count": a_count,
-                        }
-                    )
-                    return fixture.model_copy(update={"home": updated_home, "away": updated_away})
+        # Fast-path: fixture already carries an ESPN event ID and cached summary
+        if fixture.fixture_id.startswith("espn:"):
+            ev_id = fixture.fixture_id.split(":", 1)[1].strip()
+            summary = self.fetch_espn_summary(ev_id, "all", date_str, force_refresh=force_refresh)
+            if summary:
+                meta = _extract_event_meta_from_summary(summary)
+                home_id = meta["home_id"]
+                away_id = meta["away_id"]
+                lg_slug = meta["league_slug"]
+        else:
+            matched_event = self.resolve_espn_event(fixture.home.name, fixture.away.name, date_str)
+            if matched_event:
+                ev_id = matched_event["event_id"]
+                lg_slug = matched_event.get("league_slug", "all")
+                home_id = matched_event.get("home_id", "")
+                away_id = matched_event.get("away_id", "")
+                summary = self.fetch_espn_summary(
+                    ev_id, lg_slug, date_str, force_refresh=force_refresh
+                )
+
+        if summary and ev_id:
+            h_abs, h_status, h_count, a_abs, a_status, a_count = self.parse_espn_summary(
+                summary,
+                home_id,
+                away_id,
+                lg_slug,
+                date_str,
+            )
+            total_out = len(h_abs) + len(a_abs)
+            inj_suffix = (
+                f" [team injuries error: {self._last_team_inj_error}]"
+                if self._last_team_inj_error and total_out == 0
+                else ""
+            )
+            self.last_status = (
+                f"ESPN #{ev_id}: {total_out} out ({h_status}/{a_status}){inj_suffix}"
+            )
+
+            if h_abs or a_abs or h_status != "UNCONFIRMED" or a_status != "UNCONFIRMED":
+                updated_home = TeamMetrics.model_validate(
+                    {
+                        **fixture.home.model_dump(),
+                        "absences": [p.model_dump() for p in h_abs],
+                        "lineup_status": h_status,
+                        "confirmed_starters_count": h_count,
+                    }
+                )
+                updated_away = TeamMetrics.model_validate(
+                    {
+                        **fixture.away.model_dump(),
+                        "absences": [p.model_dump() for p in a_abs],
+                        "lineup_status": a_status,
+                        "confirmed_starters_count": a_count,
+                    }
+                )
+                return fixture.model_copy(update={"home": updated_home, "away": updated_away})
+            return fixture
 
         sr_fallback = self._fetch_sportradar_availability(fixture, date_str)
         if sr_fallback is not None:
             return sr_fallback
 
-        if not matched_event:
-            self.last_status = (
-                self.last_error
-                or f"ESPN Unmatched ({fixture.home.name} vs {fixture.away.name})"
-            )
+        self.last_status = (
+            self.last_error
+            or f"ESPN Unmatched ({fixture.home.name} vs {fixture.away.name})"
+        )
         return fixture
 
 

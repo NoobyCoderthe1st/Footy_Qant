@@ -2,6 +2,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Optional
 
+from utils.team_registry import normalize_team_name, team_similarity
 from curl_cffi import requests as cffi_requests
 
 from data.availability_client import (
@@ -484,7 +485,7 @@ class ESPNFixtureClient:
 
                 league_display = lg_name_hdr or st_lg_name or lg_slug
                 # Fixture.league_size enforces le=24 in models/domain.py
-                clamped_size = max(8, min(len(table_entries), 24))
+                clamped_size = max(8, min(len(table_entries), 36))
 
                 fixtures.append(
                     Fixture(

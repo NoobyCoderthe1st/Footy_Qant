@@ -105,14 +105,17 @@ class MarketContext(BaseModel):
     opening_odds: Optional[Decimal] = Field(default=None, gt=Decimal("1.00"))
     current_odds: Optional[Decimal] = Field(default=None, gt=Decimal("1.00"))
     home_win_odds: Optional[Decimal] = Field(default=None, gt=Decimal("1.00"))
+    draw_odds: Optional[Decimal] = Field(default=None, gt=Decimal("1.00"))
     away_win_odds: Optional[Decimal] = Field(default=None, gt=Decimal("1.00"))
+    opposite_odds: Optional[Decimal] = Field(default=None, gt=Decimal("1.00"))
 
 
 class Fixture(BaseModel):
     fixture_id: str
     league: str
     league_tier: int = Field(ge=1, le=4)
-    league_size: int = Field(ge=8, le=24, default=20)
+    league_size: int = Field(ge=8, le=36, default=20)
+    data_quality: Literal["verified", "partial", "missing"] = "verified"
     kickoff: datetime
     is_derby: bool = False
 
@@ -137,9 +140,10 @@ class Fixture(BaseModel):
     @computed_field
     @property
     def is_relegation_six_pointer(self) -> bool:
+        if self.league_size > 24:
+            return False
         cutoff = self.league_size - 3
         return self.home.rank >= cutoff and self.away.rank >= cutoff
-
 
 class Selection(BaseModel):
     fixture: Fixture
@@ -204,6 +208,12 @@ class Pick(BaseModel):
     kickoff: Optional[str] = None
     rules_checked: list[str] = Field(default_factory=list)
     event_id: Optional[str] = None
+    model_prob: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    market_fair_prob: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    opening_odds: Optional[float] = Field(default=None, gt=1.0)
+    closing_odds: Optional[float] = Field(default=None, gt=1.0)
+    closing_fair_prob: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    disagreement_flag: bool = False
 
     @model_validator(mode="after")
     def require_specifier_for_totals(self) -> "Pick":
@@ -228,6 +238,10 @@ class LegAudit(BaseModel):
     status: Literal["WON", "LOST", "VOID", "PENDING"] = "PENDING"
     rule_tag: str = ""
     notes: str = ""
+    model_prob: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    market_fair_prob: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    closing_odds: Optional[float] = Field(default=None, gt=1.0)
+    closing_fair_prob: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
 
 class Slip(BaseModel):
