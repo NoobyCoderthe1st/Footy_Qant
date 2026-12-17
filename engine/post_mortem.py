@@ -4,11 +4,25 @@ from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
 from typing import Any, Literal, Optional
 
+from curl_cffi import requests as cffi_requests
+
 from booker.sportradar_client import SportradarGismoClient, resolve_event_id
+from data.availability_client import (
+    ESPN_SCOREBOARD_URL,
+    _as_dict,
+    _as_list,
+    _clean_team_name,
+    _team_similarity,
+)
+from data.cache import get_cached, set_cached
 from data.fetcher import FootballDataFetcher
 from models.domain import LegAudit, Pick, Slip
 
 GradeStatus = Literal["WON", "LOST", "VOID"]
+
+_ESPN_SCORE_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
+_VOID_STATUSES = ("POSTPONED", "CANCELED", "CANCELLED", "ABANDONED")
+_EXTRA_TIME_RE = re.compile(r"\b(AET|PEN)\b", re.IGNORECASE)
 
 
 def _normalize_team(name: str) -> str:
@@ -114,6 +128,190 @@ def match_pick_to_finished_game(
     return best_match
 
 
+def _parse_score_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    text = str(val).strip()
+    return int(text) if text.isdigit() else None
+
+
+def _candidate_dates(date_str: str) -> list[str]:
+    """Checks match date first, then +/- 1 day to absorb UTC/WAT/JST boundary shifts."""
+    try:
+        base = date.fromisoformat(date_str[:10])
+    except ValueError:
+        return [date_str]
+    return [
+        base.isoformat(),
+        (base - timedelta(days=1)).isoformat(),
+        (base + timedelta(days=1)).isoformat(),
+    ]
+
+
+def _fetch_espn_scoreboard_scores(
+    date_str: str,
+    espn_cache: dict[str, list[dict[str, Any]]],
+    league_slug: str = "all",
+    force_refresh: bool = False,
+) -> list[dict[str, Any]]:
+    cache_id = f"{league_slug}:{date_str}"
+    if cache_id in espn_cache:
+        return espn_cache[cache_id]
+
+    compact = date_str.replace("-", "")
+    disk_key = f"espn_scores_{league_slug}_{compact}"
+    if not force_refresh:
+        cached = get_cached(date_str, disk_key)
+        if isinstance(cached, list) and cached:
+            cleaned = [x for x in cached if isinstance(x, dict)]
+            espn_cache[cache_id] = cleaned
+            return cleaned
+
+    url = (
+        ESPN_SCOREBOARD_URL
+        if league_slug == "all"
+        else f"{_ESPN_SCORE_BASE}/{league_slug}/scoreboard"
+    )
+    try:
+        resp = cffi_requests.get(
+            url,
+            params={"dates": compact},
+            headers={"Accept": "application/json"},
+            impersonate="chrome",
+            timeout=6,
+        )
+        if resp.status_code != 200:
+            espn_cache[cache_id] = []
+            return []
+        payload = _as_dict(resp.json())
+    except Exception:
+        espn_cache[cache_id] = []
+        return []
+
+    entries: list[dict[str, Any]] = []
+    for ev in _as_list(payload.get("events")):
+        ev_dict = _as_dict(ev)
+        comps = _as_list(ev_dict.get("competitions"))
+        if not comps:
+            continue
+        comp0 = _as_dict(comps[0])
+        competitors = _as_list(comp0.get("competitors"))
+        if len(competitors) < 2:
+            continue
+
+        status_obj = _as_dict(comp0.get("status") or ev_dict.get("status"))
+        status_type = _as_dict(status_obj.get("type"))
+        status_name = str(status_type.get("name") or "").upper()
+        completed = bool(status_type.get("completed"))
+        detail = str(
+            status_type.get("shortDetail") or status_type.get("description") or ""
+        ).strip()
+
+        home_name = away_name = ""
+        home_score: Optional[int] = None
+        away_score: Optional[int] = None
+        for c in competitors:
+            c_dict = _as_dict(c)
+            t_obj = _as_dict(c_dict.get("team"))
+            t_name = str(
+                t_obj.get("displayName")
+                or t_obj.get("shortDisplayName")
+                or t_obj.get("name")
+                or ""
+            ).strip()
+            score_val = _parse_score_int(c_dict.get("score"))
+            if c_dict.get("homeAway") == "home":
+                home_name, home_score = t_name, score_val
+            elif c_dict.get("homeAway") == "away":
+                away_name, away_score = t_name, score_val
+
+        if home_name and away_name:
+            entries.append(
+                {
+                    "event_id": str(ev_dict.get("id") or ""),
+                    "home": home_name,
+                    "away": away_name,
+                    "home_score": home_score,
+                    "away_score": away_score,
+                    "completed": completed,
+                    "status_name": status_name,
+                    "detail": detail,
+                }
+            )
+
+    if entries:
+        set_cached(date_str, disk_key, entries)
+    espn_cache[cache_id] = entries
+    return entries
+
+
+def fetch_espn_final_score(
+    home: str,
+    away: str,
+    date_str: str,
+    espn_cache: dict[str, list[dict[str, Any]]],
+    league_slugs: tuple[str, ...] = ("all",),
+    force_refresh: bool = False,
+) -> Optional[dict[str, Any]]:
+    """
+    Returns {'home_score': Optional[int], 'away_score': Optional[int], 'state': 'FINAL'|'VOID', 'note': str}
+    or None if no finished/void match was found on ESPN.
+    """
+    target_h = _clean_team_name(home)
+    target_a = _clean_team_name(away)
+
+    best_entry: Optional[dict[str, Any]] = None
+    best_score = 0.0
+
+    for d_str in _candidate_dates(date_str):
+        for slug in league_slugs:
+            for item in _fetch_espn_scoreboard_scores(
+                d_str, espn_cache, league_slug=slug, force_refresh=force_refresh
+            ):
+                h_sim = _team_similarity(target_h, _clean_team_name(str(item.get("home") or "")))
+                a_sim = _team_similarity(target_a, _clean_team_name(str(item.get("away") or "")))
+                if h_sim < 0.55 or a_sim < 0.55:
+                    continue
+                score = (h_sim + a_sim) / 2.0
+                if score > best_score:
+                    best_score = score
+                    best_entry = item
+        if best_entry is not None and best_score >= 0.65:
+            break
+
+    if best_entry is None or best_score < 0.65:
+        return None
+
+    status_name = str(best_entry.get("status_name") or "")
+    detail = str(best_entry.get("detail") or "")
+    event_id = str(best_entry.get("event_id") or "")
+    if any(tok in status_name for tok in _VOID_STATUSES):
+        return {
+            "home_score": None,
+            "away_score": None,
+            "state": "VOID",
+            "note": f"ESPN #{event_id} ({detail or status_name})",
+        }
+
+    if not best_entry.get("completed"):
+        return None
+
+    hs, as_ = best_entry.get("home_score"), best_entry.get("away_score")
+    if not isinstance(hs, int) or not isinstance(as_, int):
+        return None
+
+    note = f"ESPN #{event_id}"
+    if _EXTRA_TIME_RE.search(f"{status_name} {detail}"):
+        note += f" — verify 90m regulation score ({detail or status_name})"
+
+    return {
+        "home_score": hs,
+        "away_score": as_,
+        "state": "FINAL",
+        "note": note,
+    }
+
+
 def _slip_date_window(slip: Slip) -> tuple[str, str]:
     """Returns a v4-safe (dateFrom, dateTo) window (<= 9 days) covering the slip's matches."""
     dates: list[date] = []
@@ -158,10 +356,12 @@ def _build_audit_entry(
         kwargs["event_id"] = event_id or getattr(pick, "event_id", None)
     return LegAudit(**kwargs)
 
+
 def _merge_notes(prior: Optional[LegAudit], auto_note: str) -> str:
     if prior and prior.notes and not prior.notes.startswith("Awaiting FT score"):
         return prior.notes
     return auto_note
+
 
 def score_slip(
     slip: Slip,
@@ -169,8 +369,12 @@ def score_slip(
     force_refresh: bool = True,
     sr_client: Optional[SportradarGismoClient] = None,
     progress_callback: Optional[Any] = None,
+    espn_cache: Optional[dict[str, list[dict[str, Any]]]] = None,
 ) -> Slip:
-    """Fetches final scores from football-data.org (with Sportradar Gismo fallback) to grade a Slip."""
+    """
+    Fetches final scores from football-data.org, falling back to Sportradar Gismo
+    and ESPN's public Soccer API to grade a Slip.
+    """
     finished_matches: list[dict[str, Any]] = []
     if fetcher is not None:
         try:
@@ -181,11 +385,12 @@ def score_slip(
         except Exception:
             finished_matches = []
 
-    existing_by_pair = {
-        (a.home.lower(), a.away.lower()): a for a in slip.audits
-    }
+    existing_by_pair = {(a.home.lower(), a.away.lower()): a for a in slip.audits}
     updated_audits: list[LegAudit] = []
     active_sr: Optional[SportradarGismoClient] = sr_client
+    local_espn_cache: dict[str, list[dict[str, Any]]] = (
+        espn_cache if espn_cache is not None else {}
+    )
     total_picks = max(1, len(slip.picks))
 
     for idx, pick in enumerate(slip.picks):
@@ -197,7 +402,7 @@ def score_slip(
 
         # 1. Primary grading via football-data.org (12 major leagues)
         if matched is not None:
-            ft = matched.get("score", {}).get("fullTime", {})
+            ft = _as_dict(_as_dict(matched.get("score")).get("fullTime"))
             hg, ag = ft.get("home"), ft.get("away")
             if isinstance(hg, int) and isinstance(ag, int):
                 status, auto_note = grade_pick(pick, hg, ag)
@@ -207,7 +412,7 @@ def score_slip(
                         prior,
                         final_score=f"{hg}-{ag}",
                         status=status,
-                        notes=(prior.notes if prior and prior.notes else auto_note),
+                        notes=_merge_notes(prior, auto_note),
                     )
                 )
                 continue
@@ -217,6 +422,12 @@ def score_slip(
             updated_audits.append(prior)
             continue
 
+        slip_date = (
+            pick.kickoff[:10]
+            if pick.kickoff
+            else (slip.created_at[:10] if slip.created_at else date.today().isoformat())
+        )
+
         # 3. Secondary-league fallback via Sportradar Gismo
         resolved_eid: Optional[str] = getattr(pick, "event_id", None) or resolve_event_id(
             pick.home, pick.away
@@ -224,11 +435,6 @@ def score_slip(
         if resolved_eid:
             if active_sr is None:
                 active_sr = SportradarGismoClient()
-            slip_date = (
-                pick.kickoff[:10]
-                if pick.kickoff
-                else (slip.created_at[:10] if slip.created_at else date.today().isoformat())
-            )
             try:
                 sr_res = active_sr.fetch_match_result(
                     resolved_eid, slip_date, force_refresh=force_refresh
@@ -248,11 +454,7 @@ def score_slip(
                             prior,
                             final_score="VOID",
                             status="VOID",
-                            notes=(
-                                prior.notes
-                                if prior and prior.notes
-                                else "Match cancelled/walkover (Sportradar)."
-                            ),
+                            notes=_merge_notes(prior, "Match cancelled/walkover (Sportradar)."),
                             event_id=resolved_eid,
                         )
                     )
@@ -266,13 +468,57 @@ def score_slip(
                             prior,
                             final_score=f"{hg}-{ag}",
                             status=status,
-                            notes=(prior.notes if prior and prior.notes else auto_note),
+                            notes=_merge_notes(prior, auto_note),
                             event_id=resolved_eid,
                         )
                     )
                     continue
 
-        # 4. Otherwise keep PENDING
+        # 4. Secondary-league fallback via ESPN Soccer API (J.League, UWCL, etc.)
+        try:
+            espn_res = fetch_espn_final_score(
+                pick.home,
+                pick.away,
+                slip_date,
+                espn_cache=local_espn_cache,
+                force_refresh=force_refresh,
+            )
+        except Exception:
+            espn_res = None
+
+        if espn_res is not None:
+            espn_state = str(espn_res.get("state") or "")
+            espn_note = str(espn_res.get("note") or "")
+            if espn_state == "VOID":
+                updated_audits.append(
+                    _build_audit_entry(
+                        pick,
+                        prior,
+                        final_score="VOID",
+                        status="VOID",
+                        notes=_merge_notes(prior, espn_note),
+                        event_id=resolved_eid,
+                    )
+                )
+                continue
+
+            hg, ag = espn_res.get("home_score"), espn_res.get("away_score")
+            if espn_state == "FINAL" and isinstance(hg, int) and isinstance(ag, int):
+                status, auto_note = grade_pick(pick, hg, ag)
+                combined_note = f"{auto_note} ({espn_note})" if auto_note else espn_note
+                updated_audits.append(
+                    _build_audit_entry(
+                        pick,
+                        prior,
+                        final_score=f"{hg}-{ag}",
+                        status=status,
+                        notes=_merge_notes(prior, combined_note),
+                        event_id=resolved_eid,
+                    )
+                )
+                continue
+
+        # 5. Otherwise keep PENDING
         updated_audits.append(
             _build_audit_entry(
                 pick,

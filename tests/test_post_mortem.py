@@ -92,3 +92,82 @@ def test_post_mortem_stats_aggregation() -> None:
     assert stats["slips_settled"] == 1
     assert stats["slips_won"] == 0
     assert stats["failure_tags"] == [{"Post-Mortem Rule Tag": "RULE_01_BOUNCE", "Losses": 1}]
+
+
+def test_espn_fallback_grades_jleague_and_uwcl_slips(monkeypatch) -> None:
+    from engine import post_mortem
+    from models.domain import LegAudit, Pick, Slip
+
+    sample_entries = [
+        {
+            "event_id": "401916972",
+            "home": "Bayern Munich",
+            "away": "Barcelona",
+            "home_score": 4,
+            "away_score": 2,
+            "completed": True,
+            "status_name": "STATUS_FULL_TIME",
+            "detail": "FT",
+        },
+        {
+            "event_id": "401877526",
+            "home": "Gamba Osaka",
+            "away": "Kashiwa Reysol",
+            "home_score": 1,
+            "away_score": 0,
+            "completed": True,
+            "status_name": "STATUS_FULL_TIME",
+            "detail": "FT",
+        },
+    ]
+
+    monkeypatch.setattr(post_mortem, "resolve_event_id", lambda h, a: None)
+    monkeypatch.setattr(
+        post_mortem,
+        "_fetch_espn_scoreboard_scores",
+        lambda d_str, cache, league_slug="all", force_refresh=False: (
+            sample_entries if d_str == "2026-12-16" else []
+        ),
+    )
+
+    slip = Slip(
+        id="slip_4cfe5465",
+        created_at="2026-12-16T09:00:00+00:00",
+        booking_code="XZJSPB",
+        picks=[
+            Pick(
+                home="G Osaka",
+                away="Kashiwa",
+                market="Double Chance",
+                outcome="Draw or Away",
+            ),
+            Pick(
+                home="Munich",
+                away="Barcelona",
+                market="Over/Under",
+                specifier="total=2.5",
+                outcome="Over 2.5",
+            ),
+        ],
+        audits=[
+            LegAudit(
+                home="G Osaka",
+                away="Kashiwa",
+                market="Double Chance",
+                outcome="Draw or Away",
+                status="PENDING",
+                notes="Awaiting FT score.",
+            ),
+        ],
+    )
+
+    scored = post_mortem.score_slip(slip, fetcher=None, force_refresh=True)
+    by_home = {a.home: a for a in scored.audits}
+
+    assert by_home["G Osaka"].final_score == "1-0"
+    assert by_home["G Osaka"].status == "LOST"
+    assert by_home["G Osaka"].notes == "ESPN #401877526"
+
+    assert by_home["Munich"].final_score == "4-2"
+    assert by_home["Munich"].status == "WON"
+    assert by_home["Munich"].notes == "ESPN #401916972"
