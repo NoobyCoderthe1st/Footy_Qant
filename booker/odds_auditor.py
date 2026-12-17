@@ -2,7 +2,8 @@ import time
 from dataclasses import dataclass
 
 from booker.client import (
-    extract_1x2_odds,
+    extract_1x2_full_odds,
+    extract_opposite_odds,
     extract_selection_with_odds,
     fetch_event_markets,
     resolve_event_id,
@@ -22,8 +23,9 @@ def run_hostile_audit(
     selections: list[Selection], delay: float = 0.5
 ) -> tuple[list[AuditedLeg], list[AuditedLeg]]:
     """
-    Fetches live Football.com odds for each Selection, populates MarketContext,
-    and runs all 21 match-level Veteran Rules.
+    Fetches live Football.com odds for each Selection, populates full MarketContext
+    (including draw_odds and 2-way opposite_odds for exact Power/Shin de-vigging),
+    and runs all match-level Veteran Rules.
     Returns (approved_legs, rejected_legs).
     """
     approved: list[AuditedLeg] = []
@@ -57,12 +59,15 @@ def run_hostile_audit(
                 )
                 sel = sel.model_copy(update={"market": "1X2"})
 
-            home_win, away_win = extract_1x2_odds(markets)
+            home_win, draw_odds, away_win = extract_1x2_full_odds(markets)
+            opposite_odds = extract_opposite_odds(markets, order_payload)
 
-            # Attach live odds to the Selection's MarketContext
+            # Attach full live odds context for Rules 1/12 and exact Power/Shin de-vigging
             sel.market_ctx.current_odds = live_odds
             sel.market_ctx.home_win_odds = home_win
+            sel.market_ctx.draw_odds = draw_odds
             sel.market_ctx.away_win_odds = away_win
+            sel.market_ctx.opposite_odds = opposite_odds
 
             report = evaluate_selection(sel)
             leg = AuditedLeg(report=report, order_payload=order_payload)

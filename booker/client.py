@@ -11,6 +11,8 @@ from typing import Optional
 from curl_cffi import requests
 from curl_cffi.const import CurlOpt
 from curl_cffi.requests.exceptions import RequestException
+from utils.team_registry import normalize_team_name, team_similarity
+
 
 BASE_URL = "https://www.football.com/api/ng"
 HEADERS = {
@@ -136,15 +138,15 @@ def extract_selection(
 
 
 def _to_decimal(val) -> Decimal | None:
-    if val is None:
+    if val is None or isinstance(val, bool):
         return None
     try:
         d = Decimal(str(val))
-        return d if d > Decimal("1.00") else None
+        return d if d.is_finite() and d > Decimal("1.00") else None
     except (InvalidOperation, ValueError):
         return None
 
-
+    
 def extract_selection_with_odds(
     event_id: str,
     markets: list[dict],
@@ -182,20 +184,70 @@ def extract_selection_with_odds(
     )
 
 
-def extract_1x2_odds(markets: list[dict]) -> tuple[Decimal | None, Decimal | None]:
-    """Pulls (home_win_odds, away_win_odds) from the base 1X2 market for Rules 1 & 12."""
+def extract_1x2_full_odds(
+    markets: list[dict],
+) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    """Pulls (home_win_odds, draw_odds, away_win_odds) from the base 1X2 market."""
     for market in markets:
         m_name = (market.get("desc") or market.get("name") or "").strip().lower()
         if m_name == "1x2" and not market.get("specifier"):
-            home_odds, away_odds = None, None
+            home_odds = draw_odds = away_odds = None
             for outcome in market.get("outcomes", []):
                 o_desc = (outcome.get("desc") or "").strip().lower()
-                if o_desc == "home":
+                if o_desc in ("home", "1"):
                     home_odds = _to_decimal(outcome.get("odds"))
-                elif o_desc == "away":
+                elif o_desc in ("draw", "x"):
+                    draw_odds = _to_decimal(outcome.get("odds"))
+                elif o_desc in ("away", "2"):
                     away_odds = _to_decimal(outcome.get("odds"))
-            return home_odds, away_odds
-    return None, None
+            if any(o is not None for o in (home_odds, draw_odds, away_odds)):
+                return home_odds, draw_odds, away_odds
+    return None, None, None
+
+
+def extract_1x2_odds(markets: list[dict]) -> tuple[Decimal | None, Decimal | None]:
+    """Pulls (home_win_odds, away_win_odds) from the base 1X2 market for Rules 1 & 12."""
+    home_odds, _, away_odds = extract_1x2_full_odds(markets)
+    return home_odds, away_odds
+
+
+def extract_opposite_odds(
+    markets: list[dict],
+    order_payload: dict,
+) -> Decimal | None:
+    """
+    Returns the opposing outcome's decimal odds for true 2-way markets
+    (e.g. Over/Under, Draw No Bet) using the exact market matched by order_payload.
+    Returns None for 3-way markets (1X2, 1X2 - 2UP, Double Chance) or inactive books.
+    """
+    target_market_id = str(order_payload.get("marketId") or "")
+    target_specifier = order_payload.get("specifier")
+    target_outcome_id = str(order_payload.get("outcomeId") or "")
+    if not target_market_id or not target_outcome_id:
+        return None
+
+    for market in markets:
+        if str(market.get("id") or "") != target_market_id:
+            continue
+        if market.get("specifier") != target_specifier:
+            continue
+
+        m_name = (market.get("desc") or market.get("name") or "").strip().lower()
+        if "1x2" in m_name or m_name == "double chance":
+            return None
+
+        outcomes = market.get("outcomes") or []
+        if len(outcomes) != 2:
+            return None
+
+        others = [o for o in outcomes if str(o.get("id") or "") != target_outcome_id]
+        if len(others) != 1:
+            return None
+        if others[0].get("isActive") in (0, "0", False):
+            return None
+        return _to_decimal(others[0].get("odds"))
+
+    return None
 
 
 # Bottom of booker.py — append these two functions
@@ -239,11 +291,8 @@ BLOCKED_TAGS = ("srl", "u19", "u21", "u23", "women", "esports")
 
 
 def _normalize_team(name: str) -> str:
-    """Lowercases, expands 'utd' -> 'united', and strips club suffixes."""
-    text = name.lower().strip()
-    text = re.sub(r"\butd\b", "united", text)
-    text = re.sub(r"\b(fc|afc|sc|cf|fk|ac|as)\b", "", text)
-    return " ".join(text.split())
+    """Delegates to the canonical team registry."""
+    return normalize_team_name(name)
 
 
 def _is_blocked_variant(event: dict, home: str, away: str) -> bool:
@@ -259,19 +308,15 @@ def match_event_id(
     events: list[dict], home: str, away: str, threshold: float = 0.6
 ) -> str:
     """Finds the best-matching eventId by scoring both home and away team names."""
-    target_home = _normalize_team(home)
-    target_away = _normalize_team(away)
-
     best_id, best_score = None, 0.0
     for ev in events:
         if _is_blocked_variant(ev, home, away):
             continue
 
-        ev_home = _normalize_team(ev.get("homeTeamName") or "")
-        ev_away = _normalize_team(ev.get("awayTeamName") or "")
-
-        home_score = SequenceMatcher(None, target_home, ev_home).ratio()
-        away_score = SequenceMatcher(None, target_away, ev_away).ratio()
+        home_score = team_similarity(home, ev.get("homeTeamName") or "")
+        away_score = team_similarity(away, ev.get("awayTeamName") or "")
+        if home_score < 0.55 or away_score < 0.55:
+            continue
         avg_score = (home_score + away_score) / 2
 
         if avg_score > best_score:
@@ -283,6 +328,7 @@ def match_event_id(
         )
 
     return best_id
+
 
 def resolve_event_id(home: str, away: str) -> str:
     """Resolves a fixture's eventId, falling back to the away team if home search fails."""
