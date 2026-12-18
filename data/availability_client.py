@@ -51,6 +51,35 @@ def _as_list(val: Any) -> list[Any]:
     return val if isinstance(val, list) else []
 
 
+_LINEUP_RANK: dict[LineupStatus, int] = {
+    "UNCONFIRMED": 0,
+    "PREDICTED": 1,
+    "CONFIRMED": 2,
+}
+
+
+def _upgrade_lineup_status(current: LineupStatus, candidate: LineupStatus) -> LineupStatus:
+    return candidate if _LINEUP_RANK[candidate] > _LINEUP_RANK[current] else current
+
+
+def _merge_absences(
+    primary: list[PlayerAbsence],
+    extra: list[PlayerAbsence],
+) -> list[PlayerAbsence]:
+    merged = list(primary)
+    seen = {
+        re.sub(r"[^a-z]", "", unicodedata.normalize("NFKD", p.name).lower())
+        for p in primary
+    }
+    for item in extra:
+        key = re.sub(r"[^a-z]", "", unicodedata.normalize("NFKD", item.name).lower())
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        merged.append(item)
+    return merged
+
 def _short_err(err: str, limit: int = 110) -> str:
     cleaned = err.split(" See https://curl.se/")[0].strip()
     return cleaned if len(cleaned) <= limit else f"{cleaned[:limit]}..."
@@ -167,9 +196,10 @@ class AvailabilityClient:
     and Sportradar Gismo fallback.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, fotmob_client: Optional[Any] = None) -> None:
         self.session = cffi_requests.Session(impersonate="chrome")
         self.headers = {"Accept": "application/json"}
+        self.fotmob_client = fotmob_client
         self._espn_slate_cache: dict[str, list[dict[str, str]]] = {}
         self._espn_summary_cache: dict[str, dict[str, Any]] = {}
         self._espn_team_inj_cache: dict[str, list[PlayerAbsence]] = {}
@@ -582,6 +612,70 @@ class AvailabilityClient:
         )
         return fixture.model_copy(update={"home": updated_home, "away": updated_away})
 
+    def _apply_fotmob_overlay(
+        self,
+        fixture: Fixture,
+        date_str: str,
+        base_status: str,
+    ) -> Fixture:
+        if self.fotmob_client is None:
+            self.last_status = base_status
+            return fixture
+
+        need_fm = (
+            fixture.home.lineup_status != "CONFIRMED"
+            or fixture.away.lineup_status != "CONFIRMED"
+            or (len(fixture.home.absences) + len(fixture.away.absences)) == 0
+        )
+        if not need_fm:
+            self.last_status = base_status
+            return fixture
+
+        try:
+            fm = self.fotmob_client.fetch_fixture_lineup(fixture, date_str)
+        except Exception:
+            fm = None
+
+        if fm is None:
+            fm_err = getattr(self.fotmob_client, "last_error", None)
+            self.last_status = f"{base_status} | FotMob: {fm_err}" if fm_err else base_status
+            return fixture
+
+        h_abs = _merge_absences(fixture.home.absences, fm.home_absences)
+        a_abs = _merge_absences(fixture.away.absences, fm.away_absences)
+        h_status = _upgrade_lineup_status(fixture.home.lineup_status, fm.home_status)
+        a_status = _upgrade_lineup_status(fixture.away.lineup_status, fm.away_status)
+        h_count = 11 if h_status == "CONFIRMED" else None
+        a_count = 11 if a_status == "CONFIRMED" else None
+
+        forms = (
+            f" {fm.home_formation}/{fm.away_formation}"
+            if fm.home_formation or fm.away_formation
+            else ""
+        )
+        self.last_status = (
+            f"FotMob #{fm.match_id} [{fm.lineup_type}{forms}]: "
+            f"{len(h_abs) + len(a_abs)} out ({h_status}/{a_status}) | {base_status}"
+        )
+
+        updated_home = TeamMetrics.model_validate(
+            {
+                **fixture.home.model_dump(),
+                "absences": [p.model_dump() for p in h_abs],
+                "lineup_status": h_status,
+                "confirmed_starters_count": h_count,
+            }
+        )
+        updated_away = TeamMetrics.model_validate(
+            {
+                **fixture.away.model_dump(),
+                "absences": [p.model_dump() for p in a_abs],
+                "lineup_status": a_status,
+                "confirmed_starters_count": a_count,
+            }
+        )
+        return fixture.model_copy(update={"home": updated_home, "away": updated_away})
+
     def enrich_fixture_availability(self, fixture: Fixture, date_str: str) -> Fixture:
         self.last_error = None
         self._last_team_inj_error = None
@@ -594,7 +688,6 @@ class AvailabilityClient:
         away_id = ""
         summary: dict[str, Any] = {}
 
-        # Fast-path: fixture already carries an ESPN event ID and cached summary
         if fixture.fixture_id.startswith("espn:"):
             ev_id = fixture.fixture_id.split(":", 1)[1].strip()
             summary = self.fetch_espn_summary(ev_id, "all", date_str, force_refresh=force_refresh)
@@ -628,9 +721,7 @@ class AvailabilityClient:
                 if self._last_team_inj_error and total_out == 0
                 else ""
             )
-            self.last_status = (
-                f"ESPN #{ev_id}: {total_out} out ({h_status}/{a_status}){inj_suffix}"
-            )
+            base_status = f"ESPN #{ev_id}: {total_out} out ({h_status}/{a_status}){inj_suffix}"
 
             if h_abs or a_abs or h_status != "UNCONFIRMED" or a_status != "UNCONFIRMED":
                 updated_home = TeamMetrics.model_validate(
@@ -649,19 +740,19 @@ class AvailabilityClient:
                         "confirmed_starters_count": a_count,
                     }
                 )
-                return fixture.model_copy(update={"home": updated_home, "away": updated_away})
-            return fixture
+                fixture = fixture.model_copy(update={"home": updated_home, "away": updated_away})
+            return self._apply_fotmob_overlay(fixture, date_str, base_status)
 
         sr_fallback = self._fetch_sportradar_availability(fixture, date_str)
         if sr_fallback is not None:
-            return sr_fallback
+            return self._apply_fotmob_overlay(sr_fallback, date_str, self.last_status)
 
-        self.last_status = (
+        base_status = (
             self.last_error
             or f"ESPN Unmatched ({fixture.home.name} vs {fixture.away.name})"
         )
-        return fixture
+        return self._apply_fotmob_overlay(fixture, date_str, base_status)
 
-
+    
 # Backwards-compatible alias for existing imports
 FotMobAvailabilityClient = AvailabilityClient

@@ -1,0 +1,185 @@
+from datetime import datetime, timezone
+
+from data.availability_client import AvailabilityClient
+from data.fotmob_lineup_client import (
+    FotMobLineupResult,
+    _extract_match_index,
+    _parse_lineup_payload,
+)
+from models.domain import Fixture, PlayerAbsence, TeamMetrics
+
+
+def _sample_fixture(ko: datetime) -> Fixture:
+    return Fixture(
+        fixture_id="espn:999",
+        league="Premier League",
+        league_tier=1,
+        league_size=20,
+        kickoff=ko,
+        home=TeamMetrics(name="Brentford", rank=9, last_5=["W", "D", "W", "L", "W"]),
+        away=TeamMetrics(name="Newcastle United", rank=6, last_5=["W", "W", "D", "W", "L"]),
+    )
+
+
+def test_parse_predicted_lineup_and_unavailable_list() -> None:
+    eleven = [{"name": f"Player {i}", "positionStringShort": "CM"} for i in range(11)]
+    next_data = {
+        "props": {
+            "pageProps": {
+                "header": {"status": {"started": False}},
+                "content": {
+                    "lineup": {
+                        "matchId": "3dgf4m",
+                        "lineupType": "predicted",
+                        "homeTeam": {
+                            "name": "Brentford",
+                            "formation": "4-2-3-1",
+                            "starters": eleven,
+                            "unavailable": [
+                                {
+                                    "name": "Igor Thiago",
+                                    "positionStringShort": "ST",
+                                    "unavailability": {"type": "injury", "expectedReturn": "Jan 2027"},
+                                }
+                            ],
+                        },
+                        "awayTeam": {
+                            "name": "Newcastle United",
+                            "formation": "4-3-3",
+                            "starters": eleven,
+                            "unavailable": [
+                                {
+                                    "name": "Joelinton",
+                                    "positionStringShort": "CM",
+                                    "unavailability": {"type": "suspension"},
+                                }
+                            ],
+                        },
+                    }
+                },
+            }
+        }
+    }
+    res = _parse_lineup_payload(
+        next_data,
+        "Brentford",
+        "Newcastle United",
+        url="https://www.fotmob.com/matches/brentford-vs-newcastle-united/3dgf4m",
+        kickoff=datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc),
+        now_utc=datetime(2026, 12, 18, 12, 0, tzinfo=timezone.utc),
+    )
+    assert res is not None
+    assert res.home_status == "PREDICTED"
+    assert res.away_status == "PREDICTED"
+    assert res.home_formation == "4-2-3-1"
+    assert len(res.home_starters) == 11
+    assert res.home_absences[0].position == "FWD"
+    assert res.home_absences[0].status == "OUT"
+    assert res.away_absences[0].status == "SUSPENDED"
+
+
+def test_standard_lineup_type_waits_until_t95_before_confirming() -> None:
+    eleven = [{"name": f"P{i}"} for i in range(11)]
+    payload = {
+        "props": {
+            "pageProps": {
+                "header": {"status": {"started": False}},
+                "content": {
+                    "lineup": {
+                        "matchId": "m1",
+                        "lineupType": "standard",
+                        "homeTeam": {"name": "Brentford", "starters": eleven, "unavailable": []},
+                        "awayTeam": {"name": "Newcastle United", "starters": eleven, "unavailable": []},
+                    }
+                },
+            }
+        }
+    }
+    ko = datetime(2026, 12, 19, 15, 0, tzinfo=timezone.utc)
+    early = _parse_lineup_payload(
+        payload, "Brentford", "Newcastle United", "https://www.fotmob.com/matches/x/m1",
+        kickoff=ko, now_utc=datetime(2026, 12, 19, 10, 0, tzinfo=timezone.utc),
+    )
+    late = _parse_lineup_payload(
+        payload, "Brentford", "Newcastle United", "https://www.fotmob.com/matches/x/m1",
+        kickoff=ko, now_utc=datetime(2026, 12, 19, 14, 15, tzinfo=timezone.utc),
+    )
+    assert early is not None and early.home_status == "PREDICTED"
+    assert late is not None and late.home_status == "CONFIRMED"
+
+
+def test_extract_match_index_filters_dates() -> None:
+    node = {
+        "matches": [
+            {
+                "id": "1",
+                "pageUrl": "/matches/a-vs-b/1#999",
+                "home": {"name": "Brentford"},
+                "away": {"name": "Newcastle United"},
+                "status": {"utcTime": "2026-12-18T20:00:00Z"},
+            },
+            {
+                "id": "2",
+                "pageUrl": "/matches/a-vs-b/2",
+                "home": {"name": "Brentford"},
+                "away": {"name": "Newcastle United"},
+                "status": {"utcTime": "2026-12-28T20:00:00Z"},
+            },
+        ]
+    }
+    items = _extract_match_index(node, "2026-12-18")
+    assert len(items) == 1
+    assert items[0]["url"] == "https://www.fotmob.com/matches/a-vs-b/1"
+
+
+def test_overlay_merges_absences_without_downgrading_confirmed(monkeypatch) -> None:
+    class FakeFM:
+        last_error = None
+
+        def fetch_fixture_lineup(self, fixture: Fixture, date_str: str):
+            return FotMobLineupResult(
+                match_id="3dgf4m",
+                url="https://www.fotmob.com/matches/brentford-vs-newcastle-united/3dgf4m",
+                lineup_type="predicted",
+                home_status="PREDICTED",
+                away_status="PREDICTED",
+                home_formation="4-2-3-1",
+                away_formation="4-3-3",
+                home_absences=[
+                    PlayerAbsence(name="Igor Thiago", position="FWD", status="OUT"),
+                    PlayerAbsence(name="Fabio Carvalho", position="MID", status="DOUBTFUL"),
+                ],
+                away_absences=[],
+            )
+
+    summary = {
+        "header": {"league": {"slug": "eng.1"}},
+        "rosters": [
+            {"homeAway": "home", "team": {"id": "1"}, "roster": [{"starter": True}] * 11},
+            {"homeAway": "away", "team": {"id": "2"}, "roster": []},
+        ],
+        "injuries": [
+            {
+                "team": {"id": "1"},
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "athlete": {"displayName": "Igor Thiago", "position": {"abbreviation": "FWD"}},
+                    }
+                ],
+            }
+        ],
+    }
+
+    client = AvailabilityClient(fotmob_client=FakeFM())
+    monkeypatch.setattr(client, "fetch_espn_summary", lambda *args, **kwargs: summary)
+    monkeypatch.setattr(client, "_fetch_espn_team_injuries", lambda *args, **kwargs: [])
+
+    ko = datetime(2026, 12, 18, 20, 0, tzinfo=timezone.utc)
+    updated = client.enrich_fixture_availability(_sample_fixture(ko), "2026-12-18")
+    assert updated.home.lineup_status == "CONFIRMED"
+    assert updated.home.confirmed_starters_count == 11
+    assert updated.away.lineup_status == "PREDICTED"
+    assert updated.away.confirmed_starters_count is None
+    assert [p.name for p in updated.home.absences] == ["Igor Thiago", "Fabio Carvalho"]
+    assert "FotMob #3dgf4m" in client.last_status

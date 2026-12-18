@@ -3,6 +3,7 @@ import os
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal, Optional
+from data.fotmob_lineup_client import FotMobLineupClient
 
 import pandas as pd
 import streamlit as st
@@ -300,6 +301,7 @@ def _render_audit_results(
     if chosen:
         rows = []
         alarms: list[str] = []
+        used_approx_margin = False
         for leg in chosen:
             sel = leg.report.selection
             f = sel.fixture
@@ -532,7 +534,7 @@ with tab_auto:
         date_str = selected_date.isoformat()
         try:
             fetcher = FootballDataFetcher()
-            avail_client = FotMobAvailabilityClient()
+            avail_client = FotMobAvailabilityClient(fotmob_client=FotMobLineupClient())
             scout = AIScout() if use_ai_scout else None
             now_utc = datetime.now(timezone.utc)
             fixtures: list[Fixture] = []
@@ -615,7 +617,10 @@ with tab_auto:
             )
             if v4_warning:
                 st.warning(f"football-data.org diagnostic: {v4_warning}")
-                
+
+            if sr_warning:
+                st.caption(f"Sportradar diagnostic: {sr_warning}")
+
             if (sr_warning or espn_warning) and not fixtures:
                 st.warning(
                     "Discovery diagnostic: "
@@ -737,7 +742,7 @@ with tab_json:
             except Exception:
                 espn_pool = []
 
-            avail_client_json = FotMobAvailabilityClient()
+            avail_client_json = FotMobAvailabilityClient(fotmob_client=FotMobLineupClient())
             scout_json = AIScout() if use_ai_scout_json else None
             json_avail_logs: dict[str, dict[str, str]] = {}
 
