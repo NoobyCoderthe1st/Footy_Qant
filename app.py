@@ -19,9 +19,9 @@ from data.storage import load_slips, update_slip_by_id
 from engine.ai_scout import AIScout
 from engine.post_mortem import compute_post_mortem_stats, score_slip
 from engine.quant_model import (
-    _selection_model_prob,
     analyze_match_flow,
     build_5x_verdict_slip,
+    evaluate_uncertainty_adjusted_blend,
     propose_frontier_selection,
 )
 from engine.slip_builder import book_audited_legs, export_picks_json
@@ -33,7 +33,6 @@ from models.domain import (
     PlayerPosition,
     Selection,
 )
-from utils.calibration import evaluate_market_disagreement, market_fair_prob_from_context
 from utils.team_registry import canonical_pair_key, team_similarity
 
 load_dotenv(override=False)
@@ -187,6 +186,7 @@ def _render_audit_results(
     rejected: list[AuditedLeg],
     target_odds: Decimal,
     key_prefix: str,
+    guard_alarms: bool = True,
 ) -> None:
     if not approved and not rejected:
         return
@@ -253,7 +253,11 @@ def _render_audit_results(
                         elif impact_pct >= 10:
                             target_team.attacking_injuries = max(target_team.attacking_injuries, 1)
 
-    verdict = build_5x_verdict_slip(approved, target_odds=target_odds)
+    verdict = build_5x_verdict_slip(
+        approved,
+        target_odds=target_odds,
+        block_disagreement_alarms=guard_alarms,
+    )
     chosen = verdict.selected_legs
 
     if verdict.possible_today:
@@ -281,18 +285,14 @@ def _render_audit_results(
         sel = leg.report.selection
         f = sel.fixture
         flow = verdict.analyses.get(f.fixture_id) or analyze_match_flow(f)
-        p_model = max(0.0, min(1.0, float(_selection_model_prob(flow, sel))))
+        blend = evaluate_uncertainty_adjusted_blend(flow, sel)
+        p_model = float(blend["p_model"])
+        raw_mkt_fair = blend["p_mkt_fair"]
+        p_mkt_fair: Optional[float] = (
+            float(raw_mkt_fair) if isinstance(raw_mkt_fair, (int, float)) else None
+        )
+        mkt_method = str(blend["mkt_method"])
         odds_f = float(sel.odds) if sel.odds and float(sel.odds) > 1.0 else None
-
-        p_mkt_fair, mkt_method = market_fair_prob_from_context(
-            sel.market_ctx, sel.market, sel.outcome, fallback_odds=sel.odds
-        )
-        lineup_conf = (
-            f.home.lineup_status == "CONFIRMED" and f.away.lineup_status == "CONFIRMED"
-        )
-        dis = evaluate_market_disagreement(
-            p_model, p_mkt_fair, odds_f, lineup_confirmed=lineup_conf
-        )
         opening_val = (
             float(sel.market_ctx.opening_odds)
             if sel.market_ctx.opening_odds and float(sel.market_ctx.opening_odds) > 1.0
@@ -306,9 +306,9 @@ def _render_audit_results(
                 else None
             ),
             "opening_odds": opening_val,
-            "disagreement_flag": bool(dis["alarm"]),
+            "disagreement_flag": bool(blend["alarm"]),
         }
-        return flow, p_model, p_mkt_fair, mkt_method, dis
+        return flow, p_model, p_mkt_fair, mkt_method, blend
 
     st.subheader("Proof-of-Work Table (Dixon-Coles Flow & +EV Audit)")
     if chosen:
@@ -342,6 +342,7 @@ def _render_audit_results(
                     "Ranks": "Manual" if is_manual else f"{f.home.rank} vs {f.away.rank}",
                     "Lineup": f"{f.home.lineup_status}/{f.away.lineup_status}",
                     "Context": format_context_badge(f.context),
+                    "Uncert": f"{flow.uncertainty_score:.0%}",
                     "Match Flow": f"{flow.script} ({flow.lambda_home}–{flow.lambda_away} Est. xG)",
                     "Top Scorelines": flow.top_scorelines or "—",
                     "Market": sel.market,
@@ -381,6 +382,7 @@ def _render_audit_results(
                     f"Feed: `{log_entry.get('fotmob', 'N/A')}` | "
                     f"AI Scout: `{log_entry.get('ai_scout', 'N/A')}`  \n"
                     f"Context (`conf={fx.context.context_confidence:.0%}`): `{format_context_badge(fx.context)}`{ctx_suffix}  \n"
+                    f"Uncert (`{flow.uncertainty_score:.0%}`): `{', '.join(flow.uncertainty_reasons) or 'low'}`  \n"
                     f"Model Rationale: *{flow.script_rationale}*"
                 )
 
@@ -424,6 +426,8 @@ def _render_audit_results(
                             f"{dis['blended_ev']:+.1%}" if dis["blended_ev"] is not None else "—"
                         ),
                         "Alarm": dis["alarm_label"] or "OK",
+                        "Uncert": f"{flow.uncertainty_score:.0%}",
+                        "Hold Reason": verdict.excluded_reasons.get(f.fixture_id, "—"),
                         "Scout / Rationale": flow.script_rationale,
                     }
                 )
@@ -437,7 +441,12 @@ def _render_audit_results(
 
     bookable_legs = chosen if chosen else approved
     if bookable_legs:
-        if not verdict.possible_today:
+        if not chosen:
+            st.warning(
+                f"Zero legs cleared the active slip filters ({len(approved)} rule-approved leg(s) remain held back). "
+                "Verify alarms, rotation risk, and EV before booking."
+            )
+        elif not verdict.possible_today:
             st.warning(
                 f"Sub-5.0x Slate Override: Selected legs compound to {verdict.total_odds}x "
                 "(below the 4.50x target floor), but Football.com booking code generation is unlocked."
@@ -522,6 +531,12 @@ with st.sidebar:
     )
     target_odds = Decimal(str(target_odds_val))
     delay_sec = st.slider("Football.com Request Delay (s)", 0.2, 2.0, 0.5, 0.1)
+
+    guard_alarms = st.checkbox(
+        "Guard: Exclude ≥10% Market Disagreement Alarms",
+        value=True,
+        help="Prevents winner's-curse outliers (like unconfirmed large model-vs-market gaps) from entering the slip.",
+    )
 
     st.divider()
     st.subheader("API Key Status")
@@ -739,6 +754,7 @@ with tab_auto:
         st.session_state["rejected_legs"],
         target_odds,
         key_prefix="auto",
+        guard_alarms=guard_alarms,
     )
 
 # --- TAB 2: PASTE JSON & LIVE HOSTILE AUDIT ---
@@ -835,6 +851,7 @@ with tab_json:
         st.session_state["rejected_legs"],
         target_odds,
         key_prefix="json",
+        guard_alarms=guard_alarms,
     )
 
 # --- TAB 3: SLIP HISTORY ---

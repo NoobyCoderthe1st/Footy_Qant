@@ -6,7 +6,8 @@ from typing import Annotated, Literal, Optional
 from pydantic import BaseModel, ConfigDict, Field, SkipValidation
 
 from booker.odds_auditor import AuditedLeg
-from models.domain import Fixture, Selection, TeamMetrics
+from models.domain import Fixture, Selection, TeamMatchContext, TeamMetrics
+from utils.calibration import evaluate_market_disagreement, market_fair_prob_from_context
 
 GameScript = Literal[
     "HOME_SIEGE",
@@ -19,6 +20,7 @@ GameScript = Literal[
 LEAGUE_AVG_HOME_GOALS = 1.48
 LEAGUE_AVG_AWAY_GOALS = 1.16
 DIXON_COLES_RHO = -0.11
+SCORE_GRID_MAX = 10  # 0..9 goals per team keeps tail truncation < 0.5% even at lambda=3.6
 
 YOUTH_RESERVE_TOKENS = (
     "u23",
@@ -59,6 +61,8 @@ class MatchFlowAnalysis(BaseModel):
     recommended_specifier: Optional[str] = None
     recommended_prob: float = 0.0
     confidence_score: float = 0.0
+    uncertainty_score: float = 0.0
+    uncertainty_reasons: list[str] = Field(default_factory=list)
     top_scorelines: str = ""
     data_source: str = "Goals Proxy (No Optical xG)"
 
@@ -74,6 +78,7 @@ class DailySlateVerdict(BaseModel):
     combined_win_prob: float = 0.0
     expected_value: float = 0.0
     analyses: dict[str, MatchFlowAnalysis] = Field(default_factory=dict)
+    excluded_reasons: dict[str, str] = Field(default_factory=dict)
 
 
 def _poisson_pmf(k: int, lam: float) -> float:
@@ -92,11 +97,20 @@ def _dixon_coles_tau(x: int, y: int, lam_h: float, lam_a: float, rho: float) -> 
     return 1.0
 
 
+def _effective_dixon_coles_rho(fixture: Fixture) -> float:
+    ctx = fixture.context
+    if ctx.mutual_draw_benefit:
+        return -0.18
+    if ctx.tie_format == "TWO_LEG_FIRST":
+        return -0.14
+    return DIXON_COLES_RHO
+
+
 def _form_momentum_multiplier(last_5: Sequence[str]) -> float:
     """Weights recent matches heavier (oldest -> newest) into a [0.86, 1.14] scalar."""
     if not last_5:
         return 1.0
-    weights = [0.6, 0.8, 1.0, 1.2, 1.4][-len(last_5):]
+    weights = [0.6, 0.8, 1.0, 1.2, 1.4][-len(last_5) :]
     pts_map = {"W": 3.0, "D": 1.0, "L": 0.0}
     earned = sum(pts_map.get(c, 1.0) * w for c, w in zip(last_5, weights))
     max_pts = 3.0 * sum(weights)
@@ -133,6 +147,68 @@ def _has_flag(obj: object, attr_names: tuple[str, ...]) -> bool:
     return False
 
 
+def _team_context_multipliers(
+    team_ctx: TeamMatchContext,
+    opp_ctx: TeamMatchContext,
+    label: str,
+    already_fatigued: bool,
+    already_rotated: bool,
+) -> tuple[float, float, list[str]]:
+    """
+    Conservative, bounded FixtureContext adjustments separated from forced injury shocks
+    to avoid double-counting rest_days, legacy rotation_risk, or documented absences.
+    """
+    ctx_own_att = 1.0
+    ctx_opp_att = 1.0
+    notes: list[str] = []
+
+    # Unexplained starter drops catch tactical/rest rotation absent from injury lists.
+    if not already_rotated and team_ctx.unexplained_drops is not None:
+        if team_ctx.unexplained_drops >= 4:
+            ctx_own_att *= 0.92
+            ctx_opp_att *= 1.05
+            notes.append(f"{label} unexplained rotation ({team_ctx.unexplained_drops} dropped)")
+        elif team_ctx.unexplained_drops >= 2:
+            ctx_own_att *= 0.96
+            ctx_opp_att *= 1.02
+            notes.append(f"{label} minor rotation ({team_ctx.unexplained_drops} dropped)")
+
+    # Heavy 14d fixture load only applies if rest_days < 3 / fatigue didn't already trigger.
+    if not already_fatigued and (team_ctx.games_last_14d or 0) >= 4:
+        ctx_own_att *= 0.96
+        ctx_opp_att *= 1.03
+        notes.append(f"{label} {team_ctx.games_last_14d}g/14d load")
+
+    # Forward schedule sandwich is distinct from past rest days.
+    if (
+        team_ctx.next_match_days is not None
+        and team_ctx.next_match_days <= 3
+        and team_ctx.next_match_higher_priority
+    ):
+        ctx_own_att *= 0.95
+        ctx_opp_att *= 1.03
+        notes.append(f"{label} sandwich (bigger game in {team_ctx.next_match_days}d)")
+
+    if team_ctx.long_travel_flag:
+        ctx_own_att *= 0.96
+        ctx_opp_att *= 1.02
+        notes.append(f"{label} long travel")
+
+    if team_ctx.stakes == "DEAD_RUBBER":
+        ctx_own_att *= 0.93
+        ctx_opp_att *= 1.05
+        notes.append(f"{label} dead rubber")
+    elif team_ctx.stakes == "MUST_WIN" and opp_ctx.stakes in ("NORMAL", "DEAD_RUBBER"):
+        ctx_own_att *= 1.04
+        notes.append(f"{label} must-win urgency")
+
+    return (
+        max(0.85, min(1.08, ctx_own_att)),
+        max(0.95, min(1.12, ctx_opp_att)),
+        notes,
+    )
+
+
 def _team_availability_shocks(
     team: TeamMetrics,
     fixture: Fixture,
@@ -142,7 +218,7 @@ def _team_availability_shocks(
     Computes directional multipliers (own_attack_mult, opponent_attack_mult, notes):
     - Missing FWD/MID creators reduce own_attack_mult (< 1.0).
     - Missing GK/DEF starters inflate opponent_attack_mult (> 1.0).
-    - Falls back to legacy counts when structured PlayerAbsence records are absent.
+    - Applies non-duplicated FixtureContext signals (sandwich, dead rubber, unexplained drops).
     """
     own_att = 1.0
     opp_att = 1.0
@@ -216,6 +292,19 @@ def _team_availability_shocks(
         else:
             notes.append(f"{label} rotation risk")
 
+    team_ctx = fixture.context.home if side == "home" else fixture.context.away
+    opp_ctx = fixture.context.away if side == "home" else fixture.context.home
+    ctx_own_att, ctx_opp_att, ctx_notes = _team_context_multipliers(
+        team_ctx,
+        opp_ctx,
+        label,
+        already_fatigued=is_fatigued,
+        already_rotated=is_rotated,
+    )
+    own_att *= ctx_own_att
+    opp_att *= ctx_opp_att
+    notes.extend(ctx_notes)
+
     return max(0.70, own_att), min(1.35, opp_att), notes
 
 
@@ -225,10 +314,95 @@ def _availability_adjustments(fixture: Fixture) -> tuple[float, float, float, fl
     return h_own_att, h_opp_att, a_own_att, a_opp_att, h_notes + a_notes
 
 
+def _compute_uncertainty(
+    fixture: Fixture,
+    is_youth_reserve: bool,
+    is_derby: bool,
+    h2h_draw_heavy: bool,
+) -> tuple[float, list[str]]:
+    """Computes a [0.0, 1.0] uncertainty proxy from lineup status, context, and sample quality."""
+    score = 0.0
+    reasons: list[str] = []
+    ctx = fixture.context
+
+    unconf_sides = [
+        lbl
+        for lbl, tm in (("H", fixture.home), ("A", fixture.away))
+        if tm.lineup_status == "UNCONFIRMED"
+    ]
+    pred_sides = [
+        lbl
+        for lbl, tm in (("H", fixture.home), ("A", fixture.away))
+        if tm.lineup_status == "PREDICTED"
+    ]
+    if unconf_sides:
+        score += 0.15 * len(unconf_sides)
+        reasons.append(f"unconfirmed XI ({'/'.join(unconf_sides)})")
+    if pred_sides:
+        score += 0.05 * len(pred_sides)
+        reasons.append(f"predicted XI ({'/'.join(pred_sides)})")
+
+    if is_youth_reserve:
+        score += 0.25
+        reasons.append("youth/reserve squad")
+
+    if fixture.home.home_attack_rate is None or fixture.away.away_attack_rate is None:
+        score += 0.10
+        reasons.append("L5 fallback rates")
+
+    for lbl, tm, tctx in (
+        ("H", fixture.home, ctx.home),
+        ("A", fixture.away, ctx.away),
+    ):
+        if tctx.rotation_risk >= 0.45:
+            if tm.lineup_status != "CONFIRMED":
+                score += 0.20
+                reasons.append(f"{lbl} high rotation risk ({int(tctx.rotation_risk * 100)}%)")
+            else:
+                score += 0.10
+                reasons.append(f"{lbl} cohesion rotation ({int(tctx.rotation_risk * 100)}%)")
+        elif tctx.rotation_risk >= 0.30:
+            score += 0.08
+            reasons.append(f"{lbl} moderate rotation risk ({int(tctx.rotation_risk * 100)}%)")
+        if (
+            tctx.unexplained_drops is not None
+            and tctx.unexplained_drops >= 3
+            and tctx.rotation_risk < 0.45
+        ):
+            score += 0.12
+            reasons.append(f"{lbl} unexplained drops ({tctx.unexplained_drops})")
+        if tctx.stakes == "DEAD_RUBBER":
+            score += 0.15
+            reasons.append(f"{lbl} dead rubber")
+        if tctx.new_manager_games is not None and tctx.new_manager_games <= 4:
+            score += 0.15
+            reasons.append(f"{lbl} new manager ({tctx.new_manager_games}g)")
+
+    if ctx.tie_format == "FRIENDLY":
+        score += 0.35
+        reasons.append("friendly fixture")
+    elif ctx.tie_format == "TWO_LEG_SECOND":
+        score += 0.10
+        reasons.append("2nd leg knockout variance")
+
+    if ctx.mutual_draw_benefit:
+        score += 0.20
+        reasons.append("mutual draw incentive")
+    if ctx.weather_or_pitch_risk:
+        score += 0.12
+        reasons.append("weather/pitch risk")
+    if is_derby or h2h_draw_heavy:
+        score += 0.20
+        reasons.append("derby/H2H draw volatility")
+
+    return round(min(1.0, max(0.0, score)), 2), reasons
+
+
 def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
-    """Combines venue-split rates, L5 goal volume, form momentum, and directional availability."""
+    """Combines venue-split rates, L5 goal volume, form momentum, availability, and context."""
     h = fixture.home
     a = fixture.away
+    ctx = fixture.context
 
     h_att = h.home_attack_rate if h.home_attack_rate is not None else (h.goals_last_5 / 5.0)
     h_def = h.home_concede_rate if h.home_concede_rate is not None else (h.goals_conceded_last_5 / 5.0)
@@ -254,6 +428,18 @@ def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
     lam_h = raw_lam_h * h_mom * (1.0 + 0.14 * rank_edge) * h_own_att * a_opp_att
     lam_a = raw_lam_a * a_mom * (1.0 - 0.14 * rank_edge) * a_own_att * h_opp_att
 
+    # Match-level tempo suppressors
+    if ctx.mutual_draw_benefit:
+        lam_h *= 0.86
+        lam_a *= 0.86
+    elif ctx.tie_format == "TWO_LEG_FIRST":
+        lam_h *= 0.94
+        lam_a *= 0.94
+
+    if ctx.weather_or_pitch_risk:
+        lam_h *= 0.93
+        lam_a *= 0.93
+
     # Regress U23/reserve matchups 12% toward parity to reflect unpredictable senior drop-downs
     if _is_youth_or_reserve_fixture(fixture):
         mid = (lam_h + lam_a) / 2.0
@@ -264,19 +450,21 @@ def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
 
 
 def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
-    """Predicts exact match flow, scoreline distribution, availability notes, and optimal market."""
+    """Predicts match flow, scoreline distribution, uncertainty, availability/context notes, and market."""
     lam_h, lam_a = _estimate_lambdas(fixture)
     exp_total = round(lam_h + lam_a, 2)
+    rho = _effective_dixon_coles_rho(fixture)
+    ctx = fixture.context
 
     matrix: list[list[float]] = []
     norm = 0.0
-    for x in range(7):
+    for x in range(SCORE_GRID_MAX):
         row: list[float] = []
-        for y in range(7):
+        for y in range(SCORE_GRID_MAX):
             p = (
                 _poisson_pmf(x, lam_h)
                 * _poisson_pmf(y, lam_a)
-                * _dixon_coles_tau(x, y, lam_h, lam_a, DIXON_COLES_RHO)
+                * _dixon_coles_tau(x, y, lam_h, lam_a, rho)
             )
             row.append(p)
             norm += p
@@ -284,8 +472,8 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
 
     p_home = p_draw = p_away = p_o15 = p_o25 = p_btts = 0.0
     score_probs: list[tuple[float, str]] = []
-    for x in range(7):
-        for y in range(7):
+    for x in range(SCORE_GRID_MAX):
+        for y in range(SCORE_GRID_MAX):
             p = matrix[x][y] / norm
             score_probs.append((p, f"{x}-{y}"))
             if x > y:
@@ -314,6 +502,17 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
     rank_gap = fixture.away.rank - fixture.home.rank
     is_youth_reserve = _is_youth_or_reserve_fixture(fixture)
     _, _, _, _, avail_notes = _availability_adjustments(fixture)
+    uncertainty_score, uncertainty_reasons = _compute_uncertainty(
+        fixture, is_youth_reserve, is_derby, h2h_draw_heavy
+    )
+
+    can_step_to_2up = (
+        not is_youth_reserve
+        and uncertainty_score < 0.55
+        and ctx.home.stakes != "DEAD_RUBBER"
+        and ctx.away.stakes != "DEAD_RUBBER"
+        and max(ctx.home.rotation_risk, ctx.away.rotation_risk) < 0.55
+    )
 
     script: GameScript = "CAGE_GRIND"
     rationale: str = ""
@@ -322,10 +521,19 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
     rec_spec: Optional[str] = None
     rec_prob = 0.0
 
-    if is_derby or h2h_draw_heavy:
+    if ctx.tie_format == "FRIENDLY":
+        script = "VOLATILE_TRAP"
+        rationale = "Friendly fixture carries extreme rotation and tempo variance; skipped."
+    elif is_derby or h2h_draw_heavy:
         script = "VOLATILE_TRAP"
         rationale = (
             "Local derby or heavy H2H draw history distorts baseline form; high variance."
+        )
+    elif ctx.mutual_draw_benefit:
+        script = "CAGE_GRIND"
+        rationale = (
+            f"Mutual draw benefit elevates 0-0/1-1 incentives ({exp_total} Est. xG, "
+            f"{p_draw:.0%} draw); avoiding 1X2/Overs."
         )
     elif exp_total < 2.05 and p_draw >= 0.30:
         script = "CAGE_GRIND"
@@ -338,26 +546,29 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
             f"Home territorial control ({lam_h} vs {lam_a} Est. xG, +{rank_gap} rank edge); "
             f"1X holds {p_1x:.0%} probability."
         )
-        # Step up to 1X2 when Home win >= 68% or 1X is so heavy (>= 89%) that DC prices < 1.15
-        if (p_home >= 0.68 and (lam_h - lam_a) >= 1.00 and not is_youth_reserve) or (
-            p_1x >= 0.89 and p_home >= 0.68 and not is_youth_reserve
+        if (p_home >= 0.68 and (lam_h - lam_a) >= 1.00 and can_step_to_2up) or (
+            p_1x >= 0.89 and p_home >= 0.68 and can_step_to_2up
         ):
             rec_market, rec_outcome, rec_prob = "1X2 - 2UP", "Home", p_home
         else:
             rec_market, rec_outcome, rec_prob = "Double Chance", "Home or Draw", p_1x
+            if p_home >= 0.68 and (lam_h - lam_a) >= 1.00 and not can_step_to_2up and not is_youth_reserve:
+                rationale += " [Uncertainty/Context Guard — capped at DC]"
     elif (lam_a - lam_h) >= 0.65 and (-rank_gap) >= 6 and p_x2 >= 0.76:
         script = "AWAY_CONTROL"
         rationale = (
             f"Away tactical superiority ({lam_a} vs {lam_h} Est. xG, +{-rank_gap} rank edge); "
             f"X2 holds {p_x2:.0%} probability."
         )
-        if p_away >= 0.68 and (lam_a - lam_h) >= 1.05 and not is_youth_reserve:
+        if p_away >= 0.68 and (lam_a - lam_h) >= 1.05 and can_step_to_2up:
             rec_market, rec_outcome, rec_prob = "1X2 - 2UP", "Away", p_away
         else:
             rec_market, rec_outcome, rec_prob = "Double Chance", "Draw or Away", p_x2
+            if p_away >= 0.68 and (lam_a - lam_h) >= 1.05 and not can_step_to_2up and not is_youth_reserve:
+                rationale += " [Uncertainty/Context Guard — capped at DC]"
     elif lam_h >= 1.15 and lam_a >= 1.10 and p_o15 >= 0.76:
         script = "OPEN_EXCHANGE"
-        if p_o15 >= 0.87 and p_o25 >= 0.68:
+        if p_o15 >= 0.87 and p_o25 >= 0.68 and not ctx.weather_or_pitch_risk:
             rationale = (
                 f"High-tempo shoot-out ({lam_h} + {lam_a} = {exp_total} Est. xG); "
                 f"Over 1.5 is juiced ({p_o15:.0%}), stepping up to Over 2.5 ({p_o25:.0%})."
@@ -371,7 +582,7 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
             rec_market, rec_outcome, rec_spec, rec_prob = "Over/Under", "Over 1.5", "total=1.5", p_o15
     elif p_o15 >= 0.78 and exp_total >= 2.45:
         script = "OPEN_EXCHANGE"
-        if p_o15 >= 0.87 and p_o25 >= 0.68:
+        if p_o15 >= 0.87 and p_o25 >= 0.68 and not ctx.weather_or_pitch_risk:
             rationale = (
                 f"Asymmetric high goal volume ({exp_total} Est. xG); "
                 f"Over 1.5 is juiced ({p_o15:.0%}), stepping up to Over 2.5 ({p_o25:.0%})."
@@ -389,7 +600,9 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
     if is_youth_reserve:
         rationale += " [Youth/Reserve Volatility — capped at DC/O1.5]"
     if avail_notes:
-        rationale += f" [Availability: {', '.join(avail_notes)}]"
+        rationale += f" [Avail/Ctx: {', '.join(avail_notes)}]"
+    if ctx.evidence_notes:
+        rationale += f" [Notes: {'; '.join(ctx.evidence_notes[:2])}]"
 
     confidence = round(min(99.0, max(0.0, (rec_prob - 0.50) * 200.0)), 1) if rec_market else 0.0
 
@@ -415,6 +628,8 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
         recommended_specifier=rec_spec,
         recommended_prob=round(rec_prob, 4),
         confidence_score=confidence,
+        uncertainty_score=uncertainty_score,
+        uncertainty_reasons=uncertainty_reasons,
         top_scorelines=top_scores_str,
     )
 
@@ -473,6 +688,55 @@ def _selection_model_prob(flow: MatchFlowAnalysis, sel: Selection) -> float:
     return flow.recommended_prob
 
 
+def evaluate_uncertainty_adjusted_blend(
+    flow: MatchFlowAnalysis,
+    sel: Selection,
+    leg_odds: Optional[Decimal] = None,
+) -> dict[str, object]:
+    """
+    Computes market-fair probability, canonical disagreement alarm (>=10%),
+    and an uncertainty-shrunk Bayesian blend for slip ranking.
+    """
+    p_model = max(0.0, min(1.0, float(_selection_model_prob(flow, sel))))
+    odds_dec = leg_odds if leg_odds is not None else _resolve_selection_odds(sel)
+    odds_f = float(odds_dec) if odds_dec is not None and float(odds_dec) > 1.0 else None
+    raw_ev = (p_model * odds_f - 1.0) if odds_f is not None else None
+
+    p_mkt_fair, mkt_method = market_fair_prob_from_context(
+        sel.market_ctx, sel.market, sel.outcome, fallback_odds=odds_dec
+    )
+    h_st = sel.fixture.home.lineup_status
+    a_st = sel.fixture.away.lineup_status
+    both_conf = h_st == "CONFIRMED" and a_st == "CONFIRMED"
+    both_pred_or_conf = h_st in ("PREDICTED", "CONFIRMED") and a_st in ("PREDICTED", "CONFIRMED")
+
+    dis = evaluate_market_disagreement(
+        p_model, p_mkt_fair, odds_f, lineup_confirmed=both_conf
+    )
+
+    if p_mkt_fair is None:
+        blended_prob = p_model
+        eff_weight = 1.0
+    else:
+        base_w = 0.35 if both_conf else (0.25 if both_pred_or_conf else 0.20)
+        eff_weight = max(0.10, base_w * (1.0 - 0.50 * flow.uncertainty_score))
+        blended_prob = eff_weight * p_model + (1.0 - eff_weight) * p_mkt_fair
+
+    blended_ev = (blended_prob * odds_f - 1.0) if odds_f is not None else None
+    return {
+        "p_model": p_model,
+        "raw_ev": raw_ev,
+        "p_mkt_fair": p_mkt_fair,
+        "mkt_method": mkt_method,
+        "gap": dis["gap"],
+        "alarm": bool(dis["alarm"]),
+        "alarm_label": str(dis["alarm_label"]),
+        "model_weight": round(eff_weight, 3),
+        "blended_prob": round(blended_prob, 4),
+        "blended_ev": round(blended_ev, 4) if blended_ev is not None else None,
+    }
+
+
 def build_5x_verdict_slip(
     approved_legs: list[AuditedLeg],
     target_odds: Decimal = Decimal("5.00"),
@@ -481,41 +745,105 @@ def build_5x_verdict_slip(
     min_leg_prob: float = 0.68,
     min_leg_ev: float = 0.02,
     max_legs: int = 5,
+    block_disagreement_alarms: bool = False,
+    max_rotation_risk: float = 0.65,
+    min_blended_ev: Optional[float] = None,
+    rank_by: Literal["blended_ev", "raw_ev"] = "blended_ev",
 ) -> DailySlateVerdict:
     """
     Constructs a disciplined ~5.0x slip from +EV, uncorrelated legs.
+    Ranks non-alarm legs first by uncertainty-adjusted blended EV to reduce winner's curse.
     Returns possible_today=False ('NOT POSSIBLE TODAY') if the slate cannot support >= 4.50x safely.
     """
     analyses: dict[str, MatchFlowAnalysis] = {}
-    scored_candidates: list[tuple[float, float, Decimal, AuditedLeg]] = []
+    excluded_reasons: dict[str, str] = {}
+    # (not_alarm, rank_metric, -uncertainty, p_model, leg_odds, leg)
+    scored_candidates: list[tuple[bool, float, float, float, Decimal, AuditedLeg]] = []
 
     for leg in approved_legs:
         sel = leg.report.selection
+        fx = sel.fixture
+        fid = fx.fixture_id
+        match_lbl = f"{fx.home.name} vs {fx.away.name}"
         leg_odds = _resolve_selection_odds(sel)
         if leg_odds is None or leg_odds <= Decimal("1.12"):
+            excluded_reasons[fid] = f"{match_lbl}: odds missing or <= 1.12"
             continue
-        flow = analyze_match_flow(sel.fixture)
-        analyses[sel.fixture.fixture_id] = flow
 
-        p_model = _selection_model_prob(flow, sel)
-        ev = (p_model * float(leg_odds)) - 1.0
+        flow = analyze_match_flow(fx)
+        analyses[fid] = flow
+        blend = evaluate_uncertainty_adjusted_blend(flow, sel, leg_odds=leg_odds)
 
-        if p_model >= min_leg_prob and ev >= min_leg_ev:
-            scored_candidates.append((ev, p_model, leg_odds, leg))
+        p_model = float(blend["p_model"])
+        ev = float(blend["raw_ev"]) if blend["raw_ev"] is not None else -1.0
+        blended_ev = float(blend["blended_ev"]) if blend["blended_ev"] is not None else ev
+        is_alarm = bool(blend["alarm"])
+
+        if fx.context.mutual_draw_benefit:
+            excluded_reasons[fid] = f"{match_lbl}: MUTUAL_DRAW_BENEFIT"
+            continue
+
+        max_rot = max(fx.context.home.rotation_risk, fx.context.away.rotation_risk)
+        rot_unconfirmed = (
+            (fx.context.home.rotation_risk >= max_rotation_risk and fx.home.lineup_status != "CONFIRMED")
+            or (fx.context.away.rotation_risk >= max_rotation_risk and fx.away.lineup_status != "CONFIRMED")
+        )
+        if rot_unconfirmed:
+            excluded_reasons[fid] = (
+                f"{match_lbl}: HIGH_ROTATION_RISK ({int(max_rot * 100)}%, unconfirmed XI)"
+            )
+            continue
+
+        if p_model < min_leg_prob or ev < min_leg_ev:
+            excluded_reasons[fid] = (
+                f"{match_lbl}: prob {p_model:.0%} / raw EV {ev:+.1%} below floor"
+            )
+            continue
+
+        if block_disagreement_alarms and is_alarm:
+            excluded_reasons[fid] = f"{match_lbl}: {blend['alarm_label']}"
+            continue
+
+        if min_blended_ev is not None and blended_ev < min_blended_ev:
+            excluded_reasons[fid] = (
+                f"{match_lbl}: blended EV {blended_ev:+.1%} < {min_blended_ev:+.1%}"
+            )
+            continue
+
+        rank_metric = ev if rank_by == "raw_ev" else blended_ev
+        scored_candidates.append(
+            (not is_alarm, rank_metric, -flow.uncertainty_score, p_model, leg_odds, leg)
+        )
 
     if not scored_candidates:
-        return DailySlateVerdict(
-            possible_today=False,
-            headline="NOT POSSIBLE TODAY — Zero +EV High-Probability Legs",
-            reason=(
+        held_by_guard = any(
+            any(tag in msg for tag in ("MISSING_INFO_ALARM", "HIGH_ROTATION_RISK", "MUTUAL_DRAW", "blended EV"))
+            for msg in excluded_reasons.values()
+        )
+        headline = (
+            "NOT POSSIBLE TODAY — Zero Safe Unflagged +EV Legs"
+            if held_by_guard
+            else "NOT POSSIBLE TODAY — Zero +EV High-Probability Legs"
+        )
+        reason = (
+            f"Inspected {len(approved_legs)} rule-approved leg(s); {len(excluded_reasons)} held back "
+            "by probability, EV, disagreement-alarm, or context/rotation guards."
+            if held_by_guard
+            else (
                 f"Inspected {len(approved_legs)} rule-approved leg(s), but none cleared both "
                 f">= {min_leg_prob:.0%} Dixon-Coles win probability and >= +{min_leg_ev:.0%} edge "
                 "against live Football.com odds."
-            ),
+            )
+        )
+        return DailySlateVerdict(
+            possible_today=False,
+            headline=headline,
+            reason=reason,
             analyses=analyses,
+            excluded_reasons=excluded_reasons,
         )
 
-    scored_candidates.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    scored_candidates.sort(key=lambda t: (t[0], t[1], t[2], t[3]), reverse=True)
 
     chosen: list[AuditedLeg] = []
     used_leagues: set[str] = set()
@@ -523,19 +851,25 @@ def build_5x_verdict_slip(
     running_odds = Decimal("1.00")
     running_prob = 1.0
 
-    for ev, p_model, leg_odds, leg in scored_candidates:
-        if len(chosen) >= max_legs:
-            break
+    for _, _, _, p_model, leg_odds, leg in scored_candidates:
         sel = leg.report.selection
+        fid = sel.fixture.fixture_id
+        match_lbl = f"{sel.fixture.home.name} vs {sel.fixture.away.name}"
+        if len(chosen) >= max_legs:
+            excluded_reasons[fid] = f"{match_lbl}: max legs ({max_legs}) reached"
+            continue
 
         if sel.fixture.league in used_leagues:
+            excluded_reasons[fid] = f"{match_lbl}: duplicate league ({sel.fixture.league})"
             continue
         hour_bucket = sel.fixture.kickoff.hour
         if kickoff_buckets.get(hour_bucket, 0) >= 2:
+            excluded_reasons[fid] = f"{match_lbl}: kickoff wave cap ({hour_bucket:02d}:00)"
             continue
 
         candidate_odds = (running_odds * leg_odds).quantize(Decimal("0.01"))
         if candidate_odds > max_acceptable_odds and running_odds >= min_acceptable_odds:
+            excluded_reasons[fid] = f"{match_lbl}: exceeds max slip odds ({max_acceptable_odds}x)"
             continue
 
         chosen.append(leg)
@@ -561,6 +895,7 @@ def build_5x_verdict_slip(
             combined_win_prob=round(running_prob, 4),
             expected_value=round((running_prob * float(running_odds)) - 1.0, 4),
             analyses=analyses,
+            excluded_reasons=excluded_reasons,
         )
 
     slip_ev = round((running_prob * float(running_odds)) - 1.0, 4)
@@ -576,4 +911,5 @@ def build_5x_verdict_slip(
         combined_win_prob=round(running_prob, 4),
         expected_value=slip_ev,
         analyses=analyses,
+        excluded_reasons=excluded_reasons,
     )
