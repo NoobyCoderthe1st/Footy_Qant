@@ -664,12 +664,13 @@ class AvailabilityClient:
 
         try:
             fm = self.fotmob_client.fetch_fixture_lineup(fixture, date_str)
-        except Exception:
-            fm = None
+        except Exception as exc:
+            self.last_status = f"{base_status} | FotMob err: {type(exc).__name__}: {exc}"
+            return fixture
 
         if fm is None:
-            fm_err = getattr(self.fotmob_client, "last_error", None)
-            self.last_status = f"{base_status} | FotMob: {fm_err}" if fm_err else base_status
+            fm_err = getattr(self.fotmob_client, "last_error", None) or "no match/lineup data"
+            self.last_status = f"{base_status} | FotMob: {fm_err}"
             return fixture
 
         h_abs = _merge_absences(fixture.home.absences, fm.home_absences)

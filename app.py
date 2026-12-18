@@ -635,7 +635,8 @@ with tab_auto:
                 canonical_pair_key(f.home.name, f.away.name) for f in fixtures
             }
 
-            if len(fixtures) < max_fixtures:
+            sr_enabled = os.getenv("ENABLE_SPORTRADAR_DISCOVERY", "").lower() == "true"
+            if sr_enabled and len(fixtures) < max_fixtures:
                 remaining = max_fixtures - len(fixtures)
                 with st.spinner(f"Scanning secondary leagues (Sportradar Gismo) for {date_str}..."):
                     try:
@@ -670,9 +671,10 @@ with tab_auto:
                     except Exception as exc:
                         espn_warning = str(exc)
 
+            sr_label = str(sr_count) if sr_enabled else "off"
             st.caption(
                 f"Feed Scan ({date_str}): football-data.org = {v4_count} | "
-                f"Sportradar = {sr_count} | ESPN = {espn_count} fixture(s)"
+                f"Sportradar = {sr_label} | ESPN = {espn_count} fixture(s)"
             )
             if v4_warning:
                 st.warning(f"football-data.org diagnostic: {v4_warning}")

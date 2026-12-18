@@ -23,6 +23,29 @@ from utils.team_registry import team_similarity
 
 FOTMOB_BASE = "https://www.fotmob.com"
 _NEXT_DATA_RE = re.compile(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
+FOTMOB_SEARCH_URL = "https://apigw.fotmob.com/searchapi/suggest"
+
+_CHAR_MAP = str.maketrans(
+    {
+        "ø": "o", "Ø": "O", "æ": "ae", "Æ": "AE", "ß": "ss",
+        "ł": "l", "Ł": "L", "đ": "d", "Đ": "D", "ð": "d", "Ð": "D",
+        "þ": "th", "Þ": "TH", "ı": "i",
+    }
+)
+_DROP_SEARCH_TOKENS = {
+    "fc", "cf", "sc", "ac", "as", "ss", "sv", "us", "fk",
+    "kv", "kvc", "rsc", "afc", "rc", "sk", "bk", "ik", "rb", "vfb", "vfl", "tsg",
+}
+
+
+def _clean_search_term(name: str) -> str:
+    translit = name.translate(_CHAR_MAP)
+    deaccented = "".join(
+        ch for ch in unicodedata.normalize("NFKD", translit) if not unicodedata.combining(ch)
+    )
+    tokens = re.sub(r"[^a-zA-Z0-9\s]", " ", deaccented).split()
+    kept = [t for t in tokens if t.lower() not in _DROP_SEARCH_TOKENS and not t.isdigit()]
+    return " ".join(kept[:2] or tokens[:2])
 
 # Only verified league URLs live here; add more after testing in data/fotmob_leagues.json.
 VERIFIED_LEAGUE_PAGES: dict[str, str] = {
@@ -337,7 +360,7 @@ class FotMobLineupClient:
     Fetches predicted (pre-T-60m) and confirmed lineups + unavailable lists
     from FotMob SSR __NEXT_DATA__ HTML pages.
     """
-
+    
     def __init__(self) -> None:
         self.session = cffi_requests.Session(impersonate="chrome")
         self._daily_index_cache: dict[str, list[dict[str, str]]] = {}
@@ -346,6 +369,8 @@ class FotMobLineupClient:
         self._daily_failures: int = 0
         self.last_error: Optional[str] = None
         self._league_urls = self._load_league_urls()
+        self._search_cache: dict[str, dict[str, str]] = {}
+
 
     @staticmethod
     def _load_league_urls() -> dict[str, str]:
@@ -364,6 +389,7 @@ class FotMobLineupClient:
 
     def _get_html(self, url: str, timeout: int = 10) -> tuple[str, Optional[str]]:
         last_err: Optional[str] = None
+        resp = self.session.get(url, timeout=timeout, allow_redirects=True)
         for attempt in range(2):
             try:
                 resp = self.session.get(url, timeout=timeout)
@@ -473,17 +499,102 @@ class FotMobLineupClient:
                 best = item
         return best if best_score >= 0.65 else None
 
+    def _search_match_url(self, fixture: Fixture, date_str: str) -> Optional[dict[str, str]]:
+        try:
+            target_date = date.fromisoformat(date_str[:10])
+        except ValueError:
+            target_date = None
+
+        h_q = _clean_search_term(fixture.home.name)
+        a_q = _clean_search_term(fixture.away.name)
+        cache_id = f"{h_q.lower()}__{a_q.lower()}__{date_str[:10]}"
+        if cache_id in self._search_cache:
+            return self._search_cache[cache_id]
+
+        slug_key = re.sub(r"[^a-z0-9]+", "_", cache_id).strip("_")[-55:]
+        disk_key = f"fotmob_srch_{slug_key}"
+        cached = get_cached(date_str, disk_key)
+        if isinstance(cached, dict) and cached.get("url"):
+            hit = {k: str(v) for k, v in cached.items()}
+            self._search_cache[cache_id] = hit
+            return hit
+
+        best: Optional[dict[str, str]] = None
+        best_score = 0.0
+
+        for term in (f"{h_q} {a_q}".strip(), h_q, a_q):
+            if not term:
+                continue
+            try:
+                resp = self.session.get(
+                    FOTMOB_SEARCH_URL,
+                    params={"term": term, "lang": "en"},
+                    timeout=8,
+                )
+                if resp.status_code != 200:
+                    self.last_error = f"searchapi HTTP {resp.status_code}"
+                    continue
+                payload = _as_dict(resp.json())
+            except Exception as exc:
+                self.last_error = f"searchapi error: {_short_err(str(exc))}"
+                continue
+
+            for grp in _as_list(payload.get("matchSuggest")):
+                for opt in _as_list(_as_dict(grp).get("options")):
+                    p = _as_dict(_as_dict(opt).get("payload"))
+                    mid = str(p.get("id") or "").strip()
+                    hn = str(p.get("homeName") or "").strip()
+                    an = str(p.get("awayName") or "").strip()
+                    if not (mid and hn and an):
+                        continue
+
+                    m_dt_raw = str(p.get("matchDate") or "").strip()
+                    if target_date and m_dt_raw:
+                        try:
+                            m_date = datetime.fromisoformat(m_dt_raw.replace("Z", "+00:00")).date()
+                            if abs((m_date - target_date).days) > 1:
+                                continue
+                        except ValueError:
+                            pass
+
+                    h_sim = team_similarity(fixture.home.name, hn)
+                    a_sim = team_similarity(fixture.away.name, an)
+                    if h_sim < 0.55 or a_sim < 0.55:
+                        continue
+                    avg = (h_sim + a_sim) / 2.0
+                    if avg > best_score:
+                        best_score = avg
+                        best = {
+                            "match_id": mid,
+                            "home": hn,
+                            "away": an,
+                            "url": f"{FOTMOB_BASE}/match/{mid}",
+                            "utc_time": m_dt_raw,
+                        }
+            if best is not None and best_score >= 0.65:
+                set_cached(date_str, disk_key, best)
+                self._search_cache[cache_id] = best
+                return best
+        return None
+
     def resolve_match_url(self, fixture: Fixture, date_str: str) -> Optional[dict[str, str]]:
+        # 1. Unauthenticated search API (verified across non-EPL leagues)
+        hit = self._search_match_url(fixture, date_str)
+        if hit is not None:
+            return hit
+        # 2. Daily homepage index fallback
         daily = self._get_daily_index(date_str)
         hit = self._match_from_index(daily, fixture.home.name, fixture.away.name)
         if hit is not None:
             return hit
-
+        # 3. Verified league table fallback (data/fotmob_leagues.json + EPL #47)
         lg_index = self._get_league_index(fixture.league, date_str)
         if lg_index:
             return self._match_from_index(lg_index, fixture.home.name, fixture.away.name)
+        self.last_error = self.last_error or "no FotMob match URL found"
         return None
-
+    
+        
     def fetch_fixture_lineup(
         self,
         fixture: Fixture,
@@ -554,6 +665,7 @@ class FotMobLineupClient:
             now_utc=now_utc,
         )
         if parsed is None:
+            self.last_error = self.last_error or "match page lacked content.lineup"
             return stale
 
         set_cached(

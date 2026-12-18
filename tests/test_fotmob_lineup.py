@@ -183,3 +183,63 @@ def test_overlay_merges_absences_without_downgrading_confirmed(monkeypatch) -> N
     assert updated.away.confirmed_starters_count is None
     assert [p.name for p in updated.home.absences] == ["Igor Thiago", "Fabio Carvalho"]
     assert "FotMob #3dgf4m" in client.last_status
+
+
+def test_clean_search_term_handles_accents_and_numbers() -> None:
+    from data.fotmob_lineup_client import _clean_search_term
+
+    assert _clean_search_term("FC Bayern München") == "Bayern Munchen"
+    assert _clean_search_term("Telstar 1963") == "Telstar"
+    assert _clean_search_term("Kasımpaşa SK") == "Kasimpasa"
+    assert _clean_search_term("Fenerbahçe") == "Fenerbahce"
+
+
+def test_search_match_url_resolves_match_id_and_filters_date(monkeypatch) -> None:
+    from data.fotmob_lineup_client import FotMobLineupClient
+
+    client = FotMobLineupClient()
+
+    class FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {
+                "matchSuggest": [
+                    {
+                        "options": [
+                            {
+                                "payload": {
+                                    "id": "old_1",
+                                    "homeName": "Frosinone",
+                                    "awayName": "Lazio",
+                                    "matchDate": "2026-05-01T17:30:00Z",
+                                }
+                            },
+                            {
+                                "payload": {
+                                    "id": "5749794",
+                                    "homeName": "Frosinone",
+                                    "awayName": "Lazio",
+                                    "matchDate": "2026-12-18T17:30:00Z",
+                                }
+                            },
+                        ]
+                    }
+                ]
+            }
+
+    monkeypatch.setattr(client.session, "get", lambda *args, **kwargs: FakeResp())
+    ko = datetime(2026, 12, 18, 17, 30, tzinfo=timezone.utc)
+    fx = Fixture(
+        fixture_id="fd:1",
+        league="Serie A",
+        league_tier=1,
+        league_size=20,
+        kickoff=ko,
+        home=TeamMetrics(name="Frosinone Calcio", rank=6, last_5=["W", "D", "W", "L", "L"]),
+        away=TeamMetrics(name="SS Lazio", rank=1, last_5=["W", "D", "W", "W", "D"]),
+    )
+    hit = client._search_match_url(fx, "2026-12-18")
+    assert hit is not None
+    assert hit["match_id"] == "5749794"
+    assert hit["url"] == "https://www.fotmob.com/match/5749794"
