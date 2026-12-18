@@ -130,7 +130,7 @@ def test_verdict_ranks_aligned_leg_over_alarm_and_gates_when_enabled() -> None:
     )
     sel_alarm = Selection(
         fixture=fx_alarm,
-        market="1X2",
+        market="1X2 - 2UP",
         outcome="Home",
         odds=Decimal("1.40"),
         market_ctx=MarketContext(
@@ -154,7 +154,7 @@ def test_verdict_ranks_aligned_leg_over_alarm_and_gates_when_enabled() -> None:
     h_o_plus = Decimal(str(round(1.04 / clean_flow.prob_home, 2)))
     sel_clean = Selection(
         fixture=fx_clean,
-        market="1X2",
+        market="1X2 - 2UP",
         outcome="Home",
         odds=h_o_plus,
         market_ctx=MarketContext(

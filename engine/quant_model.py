@@ -600,7 +600,7 @@ def analyze_match_flow(fixture: Fixture) -> MatchFlowAnalysis:
     if is_youth_reserve:
         rationale += " [Youth/Reserve Volatility — capped at DC/O1.5]"
     if avail_notes:
-        rationale += f" [Avail/Ctx: {', '.join(avail_notes)}]"
+        rationale += f" [Availability: {', '.join(avail_notes)}]"
     if ctx.evidence_notes:
         rationale += f" [Notes: {'; '.join(ctx.evidence_notes[:2])}]"
 
