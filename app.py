@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
+from engine.backtester import graded_rows_to_csv, run_walk_forward_backtest
 from booker.odds_auditor import AuditedLeg, run_hostile_audit
 from booker.sportradar_client import SportradarGismoClient, resolve_event_id
 from data.availability_client import FotMobAvailabilityClient
@@ -47,6 +48,16 @@ from models.domain import (
     Selection,
 )
 from utils.team_registry import canonical_pair_key, team_similarity
+
+tab_auto, tab_json, tab_history, tab_pm, tab_bt = st.tabs(
+    [
+        "Auto-Scout Pipeline",
+        "Paste JSON & Live Audit",
+        "Slip History",
+        "Post-Mortem Scorer",
+        "Walk-Forward Backtest",
+    ]
+)
 
 load_dotenv(override=False)
 
@@ -1198,3 +1209,138 @@ with tab_pm:
 
                         st.success("Leg audit saved.")
                         st.rerun()
+
+# --- TAB 5: WALK-FORWARD BACKTEST & CALIBRATOR ---
+with tab_bt:
+    st.caption(
+        "Replays immutable pre-kickoff snapshots against settled SQLite scores strictly chronologically "
+        "(expanding-window walk-forward with a 2-hour finish buffer to prevent lookahead leakage). "
+        "Note: 1X2 - 2UP settled from full-time goals omits early-payout flips."
+    )
+    bc1, bc2 = st.columns(2)
+    bt_kind = bc1.selectbox(
+        "Snapshot Cohort",
+        ["ALL", "SCREENED", "BOOKED"],
+        index=0,
+        help="Use SCREENED once accumulated for unbiased rule/model testing.",
+        key="bt_kind",
+    )
+    bt_min_train = bc2.slider(
+        "Min Training Legs per Fold",
+        min_value=10,
+        max_value=100,
+        value=30,
+        step=5,
+        key="bt_min_train",
+    )
+
+    rep = run_walk_forward_backtest(snapshot_kind=bt_kind, min_train_size=bt_min_train)
+
+    if rep.readiness == "ACTIONABLE":
+        st.success(f"**{rep.readiness}** — {rep.settled_count} settled pre-kickoff leg(s).")
+    elif rep.readiness == "PRELIMINARY":
+        st.warning(
+            f"**{rep.readiness}** — {rep.settled_count} settled leg(s). "
+            "Treat fitted weights as directional until N ≥ 150."
+        )
+    else:
+        st.info(
+            f"**{rep.readiness}** — {rep.settled_count} settled leg(s) "
+            f"(raw={rep.raw_snapshots}, deduped pre-KO={rep.deduped_pre_ko}, "
+            f"unsettled={rep.unsettled_count}, dropped post-KO={rep.dropped_post_ko}). "
+            "Keep running Auto-Scout & grading Post-Mortems to populate data."
+        )
+
+    if rep.selection_bias_warning:
+        st.warning(rep.selection_bias_warning)
+
+    bm1, bm2, bm3, bm4, bm5 = st.columns(5)
+    bm1.metric("Settled Legs", rep.settled_count, help=f"SCREENED={rep.screened_settled} | BOOKED={rep.booked_settled}")
+    bm2.metric("Hit Rate", f"{rep.win_rate_pct}%" if rep.win_rate_pct is not None else "—")
+    bm3.metric(
+        "Flat 1u ROI",
+        f"{rep.flat_roi_pct:+.2f}%" if rep.flat_roi_pct is not None else "—",
+        delta=f"{rep.flat_profit_units:+.2f}u",
+    )
+    bm4.metric("Max Drawdown", f"{rep.max_drawdown_units:.2f}u")
+    bm5.metric(
+        f"Avg CLV ({rep.clv_count})",
+        f"{rep.clv_avg_pct:+.2f}%" if rep.clv_avg_pct is not None else "—",
+        help=f"{rep.clv_fair_count} fair-prob CLV, remainder raw odds ratio.",
+    )
+
+    if rep.paired_count or rep.rps_count:
+        st.subheader("Model vs De-Vigged Market vs Walk-Forward Blend (Negative Diff = Beats Market)")
+        comp_rows = [
+            {
+                "Metric": "Brier Score (All Paired)",
+                "N": rep.paired_count,
+                "Model": rep.model_brier,
+                "Market Fair": rep.market_brier,
+                "Diff vs Mkt": rep.brier_diff_vs_market,
+                "WF Blend (OOS)": rep.wf_blend_brier,
+                "WF Scaled (OOS)": rep.wf_scaled_brier,
+            },
+            {
+                "Metric": "Log Loss (All Paired)",
+                "N": rep.paired_count,
+                "Model": rep.model_log_loss,
+                "Market Fair": rep.market_log_loss,
+                "Diff vs Mkt": rep.log_loss_diff_vs_market,
+                "WF Blend (OOS)": rep.wf_blend_log_loss,
+                "WF Scaled (OOS)": rep.wf_scaled_log_loss,
+            },
+            {
+                "Metric": "3-Way 1X2 RPS",
+                "N": rep.rps_count,
+                "Model": rep.model_rps,
+                "Market Fair": rep.market_rps,
+                "Diff vs Mkt": rep.rps_diff_vs_market,
+                "WF Blend (OOS)": None,
+                "WF Scaled (OOS)": None,
+            },
+        ]
+        st.dataframe(pd.DataFrame(comp_rows), use_container_width=True, hide_index=True)
+        st.caption(
+            f"Full-sample regularized diagnostic fit (do not promote until ACTIONABLE): "
+            f"`w* (model weight) = {rep.fitted_blend_weight}` | "
+            f"`alpha* (logit temp) = {rep.fitted_temp_alpha}` | "
+            f"`rho* (Dixon-Coles) = {rep.fitted_rho}`"
+        )
+
+    if rep.reliability_buckets:
+        st.subheader("Calibration Reliability Table")
+        st.dataframe(pd.DataFrame(rep.reliability_buckets), use_container_width=True, hide_index=True)
+
+    if rep.lambda_bias:
+        st.subheader("Lambda (Est. xG) Bias Diagnostics — Deduplicated by Match")
+        st.dataframe(pd.DataFrame(rep.lambda_bias), use_container_width=True, hide_index=True)
+
+    if rep.folds:
+        with st.expander(f"Expanding Walk-Forward Folds ({len(rep.folds)} test days, OOS N={rep.wf_oos_count})"):
+            st.dataframe(pd.DataFrame(rep.folds), use_container_width=True, hide_index=True)
+
+    if rep.settled_count:
+        s1, s2 = st.columns(2)
+        with s1:
+            st.subheader("By Market")
+            st.dataframe(pd.DataFrame(rep.by_market), use_container_width=True, hide_index=True)
+            st.subheader("By Disagreement Alarm")
+            st.dataframe(pd.DataFrame(rep.by_alarm), use_container_width=True, hide_index=True)
+        with s2:
+            st.subheader("By Game Script")
+            st.dataframe(pd.DataFrame(rep.by_script), use_container_width=True, hide_index=True)
+            st.subheader("By Lineup Status")
+            st.dataframe(pd.DataFrame(rep.by_lineup), use_container_width=True, hide_index=True)
+
+        if rep.by_rule:
+            with st.expander(f"Performance by Passed Rule ({len(rep.by_rule)})"):
+                st.dataframe(pd.DataFrame(rep.by_rule), use_container_width=True, hide_index=True)
+
+        st.download_button(
+            "Download Graded Backtest CSV",
+            data=graded_rows_to_csv(rep.graded_rows),
+            file_name=f"footy_backtest_{bt_kind.lower()}_{date.today().isoformat()}.csv",
+            mime="text/csv",
+            key="bt_csv_dl",
+        )
