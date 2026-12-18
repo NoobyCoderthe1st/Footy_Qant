@@ -139,14 +139,14 @@ class FotMobXGClient:
         table = self.fetch_league_xg_table(league_name)
         return table.get(normalize_team_name(team_name))
 
-def enrich_fixture_xg(self, fixture: Any) -> Any:
-    """Attaches cached FotMob per-game xG/xGA rates onto fixture.home and fixture.away."""
-    h_xg = self.get_team_xg(fixture.league, fixture.home.name)
-    a_xg = self.get_team_xg(fixture.league, fixture.away.name)
-    if h_xg:
-        fixture.home.xg_for_pg = h_xg["xg_for_pg"]
-        fixture.home.xg_against_pg = h_xg["xg_against_pg"]
-    if a_xg:
-        fixture.away.xg_for_pg = a_xg["xg_for_pg"]
-        fixture.away.xg_against_pg = a_xg["xg_against_pg"]
-    return fixture
+    def enrich_fixture_xg(self, fixture: Any) -> Any:
+        """Attaches cached FotMob per-game xG/xGA rates onto fixture.home and fixture.away."""
+        h_xg = self.get_team_xg(fixture.league, fixture.home.name)
+        a_xg = self.get_team_xg(fixture.league, fixture.away.name)
+        if h_xg:
+            fixture.home.xg_for_pg = h_xg["xg_for_pg"]
+            fixture.home.xg_against_pg = h_xg["xg_against_pg"]
+        if a_xg:
+            fixture.away.xg_for_pg = a_xg["xg_for_pg"]
+            fixture.away.xg_against_pg = a_xg["xg_against_pg"]
+        return fixture
