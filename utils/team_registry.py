@@ -110,6 +110,21 @@ DEFAULT_TEAM_ALIASES: dict[str, str] = {
     "cologne": "koln",
     "1 cologne": "koln",
     "fc cologne": "koln",
+    "m gladbach": "borussia monchengladbach",
+    "mgladbach": "borussia monchengladbach",
+    "gladbach": "borussia monchengladbach",
+    "monchengladbach": "borussia monchengladbach",
+    "borussia monchengladbach": "borussia monchengladbach",
+    "schalke": "schalke 04",
+    "schalke 04": "schalke 04",
+    "nec": "nec nijmegen",
+    "nec nijmegen": "nec nijmegen",
+    "den haag": "ado den haag",
+    "ado den haag": "ado den haag",
+    "psv": "psv eindhoven",
+    "psv eindhoven": "psv eindhoven",
+    "zwolle": "pec zwolle",
+    "pec zwolle": "pec zwolle",
 }
 
 _USER_ALIASES_CACHE: Optional[dict[str, str]] = None
