@@ -14,6 +14,7 @@ from engine.mega_slip_builder import LegCandidate
 from engine.quant_model import _is_youth_or_reserve_fixture
 from models.domain import Fixture
 from utils.team_registry import canonical_pair_key
+from data import api_football_client
 
 _SKIP_MARKERS = (
     "women",
@@ -73,6 +74,7 @@ def scan_weekend_slate(
     context_client: Optional[Any] = None,
     quote_fn: Optional[Callable[[Fixture], list[MarketQuote]]] = None,
     injected_clients: bool = False,
+    api_football_client: Optional[Any] = None,
 ) -> WeekendScanResult:
     """
     Two-stage scanner for large weekend slates:
@@ -103,20 +105,27 @@ def scan_weekend_slate(
         if quote_fn is None:
             quote_fn = lambda fx: fetch_match_quotes(fx.home.name, fx.away.name)
 
-    # --- Stage 1: Broad discovery + dedup ---
+
+    # --- Stage 1: Broad discovery + dedup (even-split per-date cap with rollover) ---
     discovered: list[tuple[str, Fixture]] = []
     seen_matches: set[tuple[str, str, str]] = set()
+    num_dates = len(clean_dates)
 
-    for d_str in clean_dates:
-        if len(discovered) >= max_shortlist:
+    for d_idx, d_str in enumerate(clean_dates):
+        remaining_total = max_shortlist - len(discovered)
+        if remaining_total <= 0:
             break
+        remaining_dates = num_dates - d_idx
+        # Evenly divide whatever budget is left across the remaining dates
+        day_cap = max(1, (remaining_total + remaining_dates - 1) // remaining_dates)
+        day_added = 0
 
         # Primary: football-data.org (12 top competitions)
         if fetcher is not None:
             try:
                 raw_matches = fetcher.fetch_raw_fixtures(d_str)
                 for raw in raw_matches:
-                    if len(discovered) >= max_shortlist:
+                    if day_added >= day_cap or len(discovered) >= max_shortlist:
                         break
                     if raw.get("status") not in ("SCHEDULED", "TIMED"):
                         continue
@@ -143,16 +152,19 @@ def scan_weekend_slate(
                     if dedup_key not in seen_matches:
                         seen_matches.add(dedup_key)
                         discovered.append((d_str, fx))
+                        day_added += 1
             except Exception as exc:
                 warnings.append(f"football-data.org ({d_str}): {exc}")
 
         # Secondary: ESPN Soccer API
-        if espn_client is not None and len(discovered) < max_shortlist:
+        if espn_client is not None and day_added < day_cap and len(discovered) < max_shortlist:
             try:
-                remaining = max_shortlist - len(discovered)
-                espn_fxs = espn_client.fetch_daily_fixtures(d_str, max_fixtures=remaining)
+                remaining_for_day = min(day_cap - day_added, max_shortlist - len(discovered))
+                espn_fxs = espn_client.fetch_daily_fixtures(
+                    d_str, max_fixtures=remaining_for_day
+                )
                 for fx in espn_fxs:
-                    if len(discovered) >= max_shortlist:
+                    if day_added >= day_cap or len(discovered) >= max_shortlist:
                         break
                     if _to_utc(fx.kickoff) <= ref_now:
                         continue
@@ -163,8 +175,38 @@ def scan_weekend_slate(
                     if dedup_key not in seen_matches:
                         seen_matches.add(dedup_key)
                         discovered.append((d_str, fx))
+                        day_added += 1
             except Exception as exc:
                 warnings.append(f"ESPN ({d_str}): {exc}")
+
+            # Tertiary (optional): API-Football v3 global discovery plug-in
+            if (
+                api_football_client is not None
+                and getattr(api_football_client, "enabled", False)
+                and day_added < day_cap
+                and len(discovered) < max_shortlist
+            ):
+                try:
+                    remaining_for_day = min(day_cap - day_added, max_shortlist - len(discovered))
+                    af_fxs = api_football_client.fetch_daily_fixtures(
+                        d_str,
+                        max_fixtures=remaining_for_day,
+                        skip_youth_women_friendlies=skip_youth_women_friendlies,
+                    )
+                    for fx in af_fxs:
+                        if day_added >= day_cap or len(discovered) >= max_shortlist:
+                            break
+                        if _to_utc(fx.kickoff) <= ref_now:
+                            continue
+                        h_k, a_k = canonical_pair_key(fx.home.name, fx.away.name)
+                        dedup_key = (h_k, a_k, _to_utc(fx.kickoff).date().isoformat())
+                        if dedup_key not in seen_matches:
+                            seen_matches.add(dedup_key)
+                            discovered.append((d_str, fx))
+                            day_added += 1
+                except Exception as exc:
+                    warnings.append(f"API-Football ({d_str}): {exc}")
+
 
     # --- Stage 2: Deep enrichment + multi-market Football.com quotes ---
     analyses: list[MatchAnalysis] = []
@@ -236,3 +278,4 @@ def scan_weekend_slate(
         leg_pool=leg_pool,
         warnings=warnings,
     )
+
