@@ -308,6 +308,9 @@ def _render_audit_results(
             odds_f = float(sel.odds) if sel.odds and float(sel.odds) > 1.0 else None
             leg_ev = (p_model * odds_f - 1.0) if odds_f else 0.0
 
+            if mkt_method == "approx_margin":
+                used_approx_margin = True
+
             if dis["alarm"]:
                 alarms.append(f"{f.home.name} vs {f.away.name}: {dis['alarm_label']}")
 
@@ -338,6 +341,10 @@ def _render_audit_results(
                 }
             )
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        if used_approx_margin:
+            st.caption(
+                "* `Mkt Fair` marked with `*` uses an approximate 5.5% margin discount because only one side's odds were passed in `MarketContext`."
+            )
         st.caption(
             "* `Mkt Fair` marked with `*` uses an approximate 5.5% margin discount because only one side's odds were passed in `MarketContext`."
         )
@@ -535,6 +542,8 @@ with tab_auto:
             sr_warning: Optional[str] = None
             espn_warning: Optional[str] = None
 
+            v4_warning: Optional[str] = None
+            v4_none_count = 0
             with st.spinner(f"Scanning major leagues (football-data.org) for {date_str}..."):
                 try:
                     raw_matches = fetcher.fetch_raw_fixtures(date_str)
@@ -545,12 +554,21 @@ with tab_auto:
                         and datetime.fromisoformat(r["utcDate"].replace("Z", "+00:00")) > now_utc
                     ][:max_fixtures]
                     for raw in upcoming_v4:
-                        fx = fetcher.build_fixture(raw, date_str)
-                        if fx is not None:
-                            fixtures.append(fx)
+                        try:
+                            fx = fetcher.build_fixture(raw, date_str)
+                            if fx is not None:
+                                fixtures.append(fx)
+                            else:
+                                v4_none_count += 1
+                        except Exception as fx_exc:
+                            if not v4_warning:
+                                v4_warning = f"v4 build_fixture: {fx_exc}"
                     v4_count = len(fixtures)
-                except Exception:
-                    v4_count = 0
+                    if not v4_warning and v4_none_count:
+                        v4_warning = f"{v4_none_count}/{len(upcoming_v4)} fixture(s) returned None from build_fixture."
+                except Exception as exc:
+                    v4_count = len(fixtures)
+                    v4_warning = f"football-data.org: {exc}"
 
             existing_pairs = {
                 canonical_pair_key(f.home.name, f.away.name) for f in fixtures
@@ -595,6 +613,9 @@ with tab_auto:
                 f"Feed Scan ({date_str}): football-data.org = {v4_count} | "
                 f"Sportradar = {sr_count} | ESPN = {espn_count} fixture(s)"
             )
+            if v4_warning:
+                st.warning(f"football-data.org diagnostic: {v4_warning}")
+                
             if (sr_warning or espn_warning) and not fixtures:
                 st.warning(
                     "Discovery diagnostic: "
