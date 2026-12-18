@@ -89,7 +89,9 @@ class TeamMetrics(BaseModel):
     dropped_pts_vs_low_blocks_last_3: int = Field(ge=0, le=3, default=0)
     is_pragmatic_low_block: bool = False
     lineup_xi: list[str] = Field(default_factory=list)
-
+    xg_for_pg: Optional[float] = None
+    xg_against_pg: Optional[float] = None
+    
     # Legacy aggregate counters (kept in sync with structured absences)
     attacking_injuries: int = Field(ge=0, default=0)
     missing_key_spine: bool = False  # Starting GK, primary CB, or sole #6
