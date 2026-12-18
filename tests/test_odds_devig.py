@@ -216,3 +216,43 @@ def test_resolve_event_id_sanitizes_keywords_for_nuremberg_osnabruck(monkeypatch
     eid = bc.resolve_event_id("1. FC Nürnberg", "VfL Osnabruck")
     assert eid == "sr:match:nurn"
     assert seen_keywords == ["nurnberg"]
+
+
+def test_resolve_event_id_handles_srl_sittard_barca_and_jong(monkeypatch) -> None:
+    import booker.client as bc
+
+    data = {
+        "fortuna sittard": [
+            {"eventId": "srl:1", "homeTeamName": "Fortuna Sittard SRL", "awayTeamName": "Sparta Rotterdam SRL"},
+            {"eventId": "x:2", "homeTeamName": "Caledonia AIA", "awayTeamName": "Point Fortin FC"},
+        ],
+        "fortuna": [
+            {"eventId": "srl:1", "homeTeamName": "Fortuna Sittard SRL", "awayTeamName": "Sparta Rotterdam SRL"},
+        ],
+        "sittard": [
+            {"eventId": "srl:1", "homeTeamName": "Fortuna Sittard SRL", "awayTeamName": "Sparta Rotterdam SRL"},
+            {"eventId": "real:sit", "homeTeamName": "Fortuna Sittard", "awayTeamName": "Sparta Rotterdam"},
+        ],
+        "barcelona": [
+            {"eventId": "srl:2", "homeTeamName": "Barcelona SRL", "awayTeamName": "Real Sociedad SRL"},
+            {"eventId": "real:bar", "homeTeamName": "Barcelona", "awayTeamName": "Real Sociedad"},
+        ],
+        "excelsior": [
+            {"eventId": "srl:3", "homeTeamName": "Excelsior Rotterdam Srl", "awayTeamName": "AZ Alkmaar SRL"},
+            {"eventId": "real:exc", "homeTeamName": "Excelsior Rotterdam", "awayTeamName": "Alkmaar"},
+        ],
+        "az alkmaar": [
+            {"eventId": "jong:1", "homeTeamName": "Helmond Sport", "awayTeamName": "Jong AZ Alkmaar"},
+        ],
+    }
+
+    monkeypatch.setattr(bc, "search_events", lambda kw: data.get(kw.lower(), []))
+
+    assert bc.resolve_event_id("Fortuna Sittard", "Sparta Rotterdam") == "real:sit"
+    assert bc.resolve_event_id("Barça", "Real Sociedad") == "real:bar"
+    assert bc.resolve_event_id("Excelsior", "AZ") == "real:exc"
+    assert bc._is_blocked_variant(
+        {"homeTeamName": "Helmond Sport", "awayTeamName": "Jong AZ Alkmaar"},
+        "Helmond Sport",
+        "AZ Alkmaar",
+    )

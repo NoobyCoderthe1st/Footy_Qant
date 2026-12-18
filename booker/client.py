@@ -266,7 +266,7 @@ def _parse_ou_line(specifier: str | None) -> str | None:
 def extract_market_quotes(event_id: str, markets: list[dict]) -> list:
     """
     Extracts normalized MarketQuote objects across 1X2, Double Chance, Draw No Bet,
-    Over/Under (1.5/2.5/3.5), and BTTS (GG/NG) with booking-ready order_payload dicts.
+    Over/Under (1.5/2.5st/3.5), and BTTS (GG/NG) with booking-ready order_payload dicts.
     """
     from engine.match_analyzer import MarketQuote
 
@@ -405,8 +405,7 @@ def search_events(keyword: str) -> list[dict]:
     events = event_group.get("payload", {}).get("preMatch", [])
     return [ev for ev in events if ev.get("sportId", "sr:sport:1") == "sr:sport:1"]
 
-BLOCKED_TAGS = ("srl", "u19", "u21", "u23", "women", "esports")
-
+BLOCKED_TAGS = ("srl", "u19", "u21", "u23", "women", "esports", "jong")
 
 def _normalize_team(name: str) -> str:
     """Delegates to the canonical team registry."""
@@ -452,13 +451,15 @@ def _search_keywords(team_name: str) -> list[str]:
     """Builds deduplicated clean-first search terms for Football.com's /search endpoint."""
     raw = team_name.strip()
     norm = normalize_team_name(raw)
-    alpha_toks = [t for t in norm.split() if not t.isdigit() and len(t) >= 3]
+    alpha_toks = [t for t in norm.split() if not t.isdigit() and len(t) >= 2]
     clean_no_num = " ".join(alpha_toks)
-    longest = max(alpha_toks, key=len) if alpha_toks else ""
+    tok_fallbacks = sorted(
+        (t for t in alpha_toks if len(t) >= 4), key=len, reverse=True
+    )
 
     out: list[str] = []
     seen: set[str] = set()
-    for cand in (clean_no_num, norm, raw, longest):
+    for cand in (clean_no_num, norm, raw, *tok_fallbacks):
         key = cand.lower().strip()
         if key and key not in seen:
             seen.add(key)
@@ -476,17 +477,23 @@ def resolve_event_id(home: str, away: str) -> str:
             seen.add(key)
             candidates.append(kw)
 
+    best_err: Exception | None = None
     last_err: Exception | None = None
-    for kw in candidates:
+    for kw in candidates[:8]:
         try:
             return match_event_id(search_events(kw), home, away)
         except (ValueError, RuntimeError) as exc:
             last_err = exc
+            if "best score: 0.00" not in str(exc):
+                best_err = exc
 
+    if best_err is not None:
+        raise best_err
     if last_err is not None:
         raise last_err
-    raise ValueError(f"No match found for '{home} vs {away}'")   
+    raise ValueError(f"No match found for '{home} vs {away}'")
 
+    
 def book_picks(picks: list[dict], delay: float = 0.5) -> str:
     """Resolves each pick's market/outcome IDs and returns a live Football.com booking code."""
     selections = []

@@ -27,13 +27,13 @@ _CHAR_TRANSLATIONS = str.maketrans(
 # Strip only legal/club suffixes & prefixes — keep distinguishing nouns like
 # "united", "city", "town", "rovers", "real", "atletico", "sporting", "inter".
 _NOISE_TOKENS = re.compile(
-    r"\b(fc|cf|sc|afc|bfc|sfc|fk|sk|bk|if|ik|aif|ff|gf|cd|ca|ud|sd|rc|rcd|as|us|ss|ac|vfl|vfb|tsv|fsv|sv|kv|krc|club|de|la|the|and)\b",
+    r"\b(fc|cf|sc|afc|bfc|sfc|fk|sk|bk|if|ik|aif|ff|gf|cd|ca|ud|sd|rc|rcd|as|us|ss|ac|vfl|vfb|tsv|fsv|sv|sbv|kv|krc|club|de|la|the|and)\b",
     re.IGNORECASE,
 )
 
 # Asymmetric reserve/youth/gender tokens that must never cross-match.
 _SQUAD_MARKERS = frozenset(
-    {"women", "fem", "femenino", "frauen", "u19", "u20", "u21", "u23", "reserves", "reserve", "ii", "b"}
+    {"women", "fem", "femenino", "frauen", "u19", "u20", "u21", "u23", "reserves", "reserve", "jong", "ii", "b"}
 )
 
 # Pairs of tokens that indicate distinct clubs even when sharing a city/prefix.
@@ -92,6 +92,24 @@ DEFAULT_TEAM_ALIASES: dict[str, str] = {
     "universitatea craiova": "universitatea craiova",
     "nuremberg": "nurnberg",
     "1 nuremberg": "1 nurnberg",
+    "hsv": "hamburger sv",
+    "hamburg": "hamburger sv",
+    "hamburg sv": "hamburger sv",
+    "hamburger": "hamburger sv",
+    "hamburger sv": "hamburger sv",
+    "qpr": "queens park rangers",
+    "queens park rangers": "queens park rangers",
+    "az": "az alkmaar",
+    "az alkmaar": "az alkmaar",
+    "barca": "barcelona",
+    "barcelona": "barcelona",
+    "fc barcelona": "barcelona",
+    "koln": "koln",
+    "1 koln": "koln",
+    "fc koln": "koln",
+    "cologne": "koln",
+    "1 cologne": "koln",
+    "fc cologne": "koln",
 }
 
 _USER_ALIASES_CACHE: Optional[dict[str, str]] = None
@@ -143,9 +161,13 @@ def normalize_team_name(name: str, preserve_gender: bool = True) -> str:
     if raw in aliases:
         return aliases[raw]
 
-    stripped = " ".join(_NOISE_TOKENS.sub(" ", raw).split())
+    # Strip German leading ordinal "1." (e.g. "1 fc koln", "1 fsv mainz 05")
+    raw_no_ord = re.sub(r"^1\s+(?=(?:fc|fsv|sv|sc|tsv|vfl|vfb)\b)", "", raw)
+    stripped = " ".join(_NOISE_TOKENS.sub(" ", raw_no_ord).split())
     if not preserve_gender:
-        stripped = " ".join(t for t in stripped.split() if t not in {"women", "fem", "femenino", "frauen"})
+        stripped = " ".join(
+            t for t in stripped.split() if t not in {"women", "fem", "femenino", "frauen"}
+        )
 
     if stripped in aliases:
         return aliases[stripped]
@@ -166,11 +188,8 @@ def _has_club_conflict(raw_a: str, raw_b: str, norm_a: str, norm_b: str) -> bool
     if (nt_a & _SQUAD_MARKERS) != (nt_b & _SQUAD_MARKERS):
         return True
 
-    # Guard numeric club prefixes like "1860 munich" vs "bayern munich"
-    nums_a = {t for t in nt_a if t.isdigit()}
-    nums_b = {t for t in nt_b if t.isdigit()}
     # Guard numeric club tokens (e.g. "1860 munich" vs "bayern munich", "ajax 2" vs "ajax").
-    # Allow an optional 4-digit founding year (e.g. "VfL 1899 Osnabruck" vs "VfL Osnabruck")
+    # Allow an optional 4-digit founding year (1800-2099) or 2-digit year suffix (00-09, 50-99)
     # only when it appears on one side and all non-numeric tokens match exactly.
     nums_a = {t for t in nt_a if t.isdigit()}
     nums_b = {t for t in nt_b if t.isdigit()}
@@ -179,10 +198,14 @@ def _has_club_conflict(raw_a: str, raw_b: str, norm_a: str, norm_b: str) -> bool
         only_one_side = not (nums_a and nums_b)
         non_nums_equal = (nt_a - nums_a) == (nt_b - nums_b)
         all_founding_years = all(
-            len(t) == 4 and 1800 <= int(t) <= 2099 for t in diff
+            (len(t) == 4 and 1800 <= int(t) <= 2099)
+            or (len(t) == 2 and (t.startswith("0") or int(t) >= 50))
+            for t in diff
         )
         if not (only_one_side and non_nums_equal and all_founding_years):
             return True
+
+    return False
 
 
 def team_similarity(name_a: str, name_b: str) -> float:

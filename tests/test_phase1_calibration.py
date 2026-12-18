@@ -155,3 +155,26 @@ def test_team_registry_founding_year_and_nuremberg_alias() -> None:
     assert team_similarity("Ajax", "Ajax 2") <= 0.25
     assert team_similarity("Club 1899", "Club 1904") <= 0.25
     assert team_similarity("1. FC Nuremberg", "1. FC Nuremberg Women") <= 0.25
+
+
+def test_team_registry_saturday_probe_aliases_and_guards() -> None:
+    from utils.team_registry import canonical_pair_key, team_similarity
+
+    assert team_similarity("Elversberg", "SV 07 Elversberg") >= 0.85
+    assert team_similarity("HSV", "Hamburger SV") == 1.0
+    assert canonical_pair_key("Elversberg", "HSV") == canonical_pair_key(
+        "SV Elversberg", "Hamburg SV"
+    )
+    assert team_similarity("Mainz", "1. FSV Mainz 05") >= 0.85
+    assert team_similarity("1. FC Köln", "Cologne") == 1.0
+    assert team_similarity("SC Paderborn 07", "Paderborn") >= 0.85
+    assert team_similarity("QPR", "Queens Park Rangers") == 1.0
+    assert team_similarity("Excelsior", "Excelsior Rotterdam") >= 0.85
+    assert team_similarity("AZ", "Alkmaar") >= 0.85
+    assert team_similarity("Barça", "Barcelona") == 1.0
+
+    # Squad & numeric guards stay intact
+    assert team_similarity("AZ Alkmaar", "Jong AZ Alkmaar") <= 0.25
+    assert team_similarity("Bayern Munich", "Bayern Munich W") <= 0.25
+    assert team_similarity("Ajax", "Ajax 2") <= 0.25
+    assert team_similarity("Club 1899", "Club 1904") <= 0.25
