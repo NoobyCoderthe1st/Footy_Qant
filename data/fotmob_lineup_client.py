@@ -230,7 +230,10 @@ def _map_fotmob_status(raw_type: str, reason_text: str) -> AbsenceStatus:
     combined = f"{raw_type} {reason_text}".lower()
     if any(k in combined for k in ("susp", "red card", "yellow card", "ban")):
         return "SUSPENDED"
-    if any(k in combined for k in ("doubt", "questionable", "knock", "fitness", "day-to-day")):
+    if any(
+        k in combined
+        for k in ("doubt", "questionable", "knock", "fitness", "day-to-day", "day to day")
+    ):
         return "DOUBTFUL"
     return "OUT"
 
@@ -398,13 +401,14 @@ def _resolve_lineup_status(
     if starter_count < 11:
         return "UNCONFIRMED"
     lt = lineup_type.strip().lower()
+    if "laststarting" in lt or lt in ("last_starting_11", "last11", "lastxi"):
+        return "UNCONFIRMED"
     if any(tok in lt for tok in ("pred", "expect", "prob")):
         return "PREDICTED"
     if lt in ("standard", "confirmed", "official", "lineup"):
         if started or kickoff is None or now_utc is None:
             return "CONFIRMED"
         mins_to_ko = (kickoff - now_utc).total_seconds() / 60.0
-        # Guard against rare early "standard" labels before official T-95m team sheets drop.
         return "CONFIRMED" if mins_to_ko <= 95 else "PREDICTED"
     return "PREDICTED"
 
@@ -443,6 +447,15 @@ def _parse_lineup_payload(
 
     h_starters = _parse_starter_names(_as_list(h_block.get("starters")))
     a_starters = _parse_starter_names(_as_list(a_block.get("starters")))
+    is_last_xi = "laststarting" in lineup_type.lower() or lineup_type.lower() in (
+        "last_starting_11",
+        "last11",
+        "lastxi",
+    )
+    if is_last_xi:
+        h_starters = []
+        a_starters = []
+        
     h_abs = _parse_unavailable_list(_as_list(h_block.get("unavailable")))
     a_abs = _parse_unavailable_list(_as_list(a_block.get("unavailable")))
 

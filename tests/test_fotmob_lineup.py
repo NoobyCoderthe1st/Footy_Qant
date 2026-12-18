@@ -280,3 +280,52 @@ def test_unavailable_without_position_uses_conservative_weights_and_captures_rat
     assert parsed[1].goal_involvement_share == 0.01
     assert parsed[2].position == "FWD"
     assert parsed[2].goal_involvement_share == 0.18
+
+
+def test_last_starting_11_stays_unconfirmed_and_day_to_day_is_doubtful() -> None:
+    from data.fotmob_lineup_client import _map_fotmob_status, _parse_lineup_payload
+
+    assert _map_fotmob_status("injury", "injury (ret: Day to day)") == "DOUBTFUL"
+
+    eleven = [{"name": f"P{i}"} for i in range(11)]
+    payload = {
+        "props": {
+            "pageProps": {
+                "header": {"status": {"started": False}},
+                "content": {
+                    "lineup": {
+                        "matchId": "5904840",
+                        "lineupType": "lastStarting11",
+                        "homeTeam": {
+                            "name": "Kasimpasa",
+                            "formation": "4-2-3-1",
+                            "starters": eleven,
+                            "unavailable": [
+                                {"name": "Kerem Demirbay", "unavailability": {"type": "suspension"}}
+                            ],
+                        },
+                        "awayTeam": {
+                            "name": "Fenerbahce",
+                            "formation": "4-2-3-1",
+                            "starters": eleven,
+                            "unavailable": [],
+                        },
+                    }
+                },
+            }
+        }
+    }
+    res = _parse_lineup_payload(
+        payload,
+        "Kasimpasa",
+        "Fenerbahce",
+        "https://www.fotmob.com/match/5904840",
+        kickoff=datetime(2026, 12, 18, 17, 0, tzinfo=timezone.utc),
+        now_utc=datetime(2026, 12, 18, 15, 40, tzinfo=timezone.utc),
+    )
+    assert res is not None
+    assert res.home_status == "UNCONFIRMED"
+    assert res.away_status == "UNCONFIRMED"
+    assert res.home_starters == []
+    assert len(res.home_absences) == 1
+    assert res.home_absences[0].status == "SUSPENDED"
