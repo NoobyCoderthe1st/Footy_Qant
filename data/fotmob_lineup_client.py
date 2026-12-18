@@ -35,6 +35,10 @@ _CHAR_MAP = str.maketrans(
 _DROP_SEARCH_TOKENS = {
     "fc", "cf", "sc", "ac", "as", "ss", "sv", "us", "fk",
     "kv", "kvc", "rsc", "afc", "rc", "sk", "bk", "ik", "rb", "vfb", "vfl", "tsg",
+    "calcio", "ssc", "ssd", "acf", "uc", "sp", "spv", "fsv", "bsc", "hsc", "ksv",
+    "tsv", "sg", "bv", "svw", "ogc", "rcd", "cd", "ud", "ad", "sd", "ca", "sad",
+    "sl", "gd", "clube", "club", "football", "futbol", "futebol", "voetbal",
+    "fussball", "balompie", "de", "da", "do", "del", "di",
 }
 
 
@@ -46,6 +50,62 @@ def _clean_search_term(name: str) -> str:
     tokens = re.sub(r"[^a-zA-Z0-9\s]", " ", deaccented).split()
     kept = [t for t in tokens if t.lower() not in _DROP_SEARCH_TOKENS and not t.isdigit()]
     return " ".join(kept[:2] or tokens[:2])
+
+
+_SEARCH_TOKEN_ALIASES: dict[str, str] = {
+    "internazionale": "Inter",
+    "wolverhampton": "Wolves",
+}
+
+
+def _pick_core_token(cleaned: str) -> str:
+    toks = cleaned.split()
+    if not toks:
+        return ""
+    long_toks = [t for t in toks if len(t) >= 4]
+    return long_toks[0] if long_toks else toks[0]
+
+
+def _pick_longest_token(cleaned: str) -> str:
+    toks = cleaned.split()
+    return max(toks, key=len) if toks else ""
+
+
+def _build_search_terms(home_name: str, away_name: str) -> list[str]:
+    h_clean = _clean_search_term(home_name)
+    a_clean = _clean_search_term(away_name)
+    h_core = _pick_core_token(h_clean)
+    a_core = _pick_core_token(a_clean)
+    h_long = _pick_longest_token(h_clean)
+    a_long = _pick_longest_token(a_clean)
+    h_alias = next(
+        (_SEARCH_TOKEN_ALIASES[t.lower()] for t in h_clean.split() if t.lower() in _SEARCH_TOKEN_ALIASES),
+        "",
+    )
+    a_alias = next(
+        (_SEARCH_TOKEN_ALIASES[t.lower()] for t in a_clean.split() if t.lower() in _SEARCH_TOKEN_ALIASES),
+        "",
+    )
+
+    candidates = [
+        f"{h_clean} {a_clean}".strip(),
+        f"{h_alias or h_core} {a_alias or a_core}".strip(),
+        f"{h_core} {a_core}".strip(),
+        f"{h_long} {a_long}".strip(),
+        f"{h_core} {a_clean}".strip(),
+        f"{h_clean} {a_core}".strip(),
+        h_alias or h_long or h_core,
+        a_alias or a_long or a_core,
+    ]
+    terms: list[str] = []
+    seen: set[str] = set()
+    for term in candidates:
+        key = term.lower().strip()
+        if key and key not in seen:
+            seen.add(key)
+            terms.append(term.strip())
+    return terms[:6]
+
 
 # Only verified league URLs live here; add more after testing in data/fotmob_leagues.json.
 VERIFIED_LEAGUE_PAGES: dict[str, str] = {
@@ -146,7 +206,26 @@ def _map_fotmob_position(entry: dict[str, Any]) -> PlayerPosition:
         return _USUAL_POS_INT_MAP[usual]
     return "MID"
 
+_POS_FIELDS = (
+    "positionStringShort",
+    "localizedPosition",
+    "position",
+    "role",
+    "positionDescription",
+)
 
+
+def _has_explicit_position(entry: dict[str, Any]) -> bool:
+    for key in _POS_FIELDS:
+        val = entry.get(key)
+        if isinstance(val, dict):
+            val = val.get("label") or val.get("short") or val.get("name") or val.get("key")
+        if str(val or "").strip():
+            return True
+    usual = entry.get("usualPlayingPositionId")
+    return isinstance(usual, int) and not isinstance(usual, bool) and usual in _USUAL_POS_INT_MAP
+
+    
 def _map_fotmob_status(raw_type: str, reason_text: str) -> AbsenceStatus:
     combined = f"{raw_type} {reason_text}".lower()
     if any(k in combined for k in ("susp", "red card", "yellow card", "ban")):
@@ -197,17 +276,45 @@ def _parse_unavailable_list(raw_items: list[Any]) -> list[PlayerAbsence]:
         if expected and expected.lower() not in reason_text.lower():
             reason_text = f"{reason_text} (ret: {expected})"
 
+        perf = _as_dict(d.get("performance"))
+        raw_rating = perf.get("seasonRating")
+        player_rating: Optional[float] = None
+        if isinstance(raw_rating, (int, float)) and not isinstance(raw_rating, bool):
+            rv = float(raw_rating)
+            if 0.0 <= rv <= 10.0:
+                player_rating = round(rv, 2)
+
         pos = _map_fotmob_position(d)
+        pos_known = _has_explicit_position(d)
         status = _map_fotmob_status(raw_type, reason_text)
+
+        if "performance" in d and player_rating is None:
+            # No recorded season rating usually means a fringe player or long-term absentee
+            # already reflected in recent team attack/defense rates.
+            minutes_share = 0.20
+            goal_share = 0.01
+            repl_q = 0.80
+        elif not pos_known:
+            # FotMob unavailable[] omits position; keep attack drag conservative (~1.75% per OUT)
+            # instead of applying a striker/creator penalty to defenders.
+            minutes_share = 0.50
+            goal_share = 0.05
+            repl_q = 0.65
+        else:
+            minutes_share = 0.75
+            goal_share = 0.18 if pos in ("FWD", "MID") else 0.03
+            repl_q = 0.55
+
         absences.append(
             PlayerAbsence(
                 name=name,
                 position=pos,
                 status=status,
                 reason=reason_text[:80],
-                minutes_share=0.75,
-                goal_involvement_share=0.18 if pos in ("FWD", "MID") else 0.03,
-                replacement_quality=0.55,
+                minutes_share=minutes_share,
+                goal_involvement_share=goal_share,
+                player_rating=player_rating,
+                replacement_quality=repl_q,
             )
         )
     return absences
@@ -522,7 +629,7 @@ class FotMobLineupClient:
         best: Optional[dict[str, str]] = None
         best_score = 0.0
 
-        for term in (f"{h_q} {a_q}".strip(), h_q, a_q):
+        for term in _build_search_terms(fixture.home.name, fixture.away.name):
             if not term:
                 continue
             try:

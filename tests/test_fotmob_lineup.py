@@ -243,3 +243,40 @@ def test_search_match_url_resolves_match_id_and_filters_date(monkeypatch) -> Non
     assert hit is not None
     assert hit["match_id"] == "5749794"
     assert hit["url"] == "https://www.fotmob.com/match/5749794"
+
+def test_search_terms_strip_calcio_and_alias_internazionale() -> None:
+    from data.fotmob_lineup_client import _build_search_terms, _clean_search_term
+
+    assert _clean_search_term("Frosinone Calcio") == "Frosinone"
+    assert _build_search_terms("Frosinone Calcio", "SS Lazio")[0] == "Frosinone Lazio"
+    assert "Lecce Inter" in _build_search_terms("US Lecce", "FC Internazionale Milano")
+    assert "Antwerp Leuven" in _build_search_terms("Royal Antwerp FC", "OH Leuven")
+
+
+def test_unavailable_without_position_uses_conservative_weights_and_captures_rating() -> None:
+    from data.fotmob_lineup_client import _parse_unavailable_list
+
+    items = [
+        {
+            "name": "Omar Fayed",
+            "unavailability": {"type": "injury", "expectedReturn": "Doubtful"},
+            "performance": {"seasonRating": 6.17},
+        },
+        {
+            "name": "Long Term Reserve",
+            "unavailability": {"type": "injury"},
+            "performance": {"seasonRating": None},
+        },
+        {
+            "name": "Known Forward",
+            "positionStringShort": "ST",
+            "unavailability": {"type": "injury"},
+        },
+    ]
+    parsed = _parse_unavailable_list(items)
+    assert parsed[0].status == "DOUBTFUL"
+    assert parsed[0].player_rating == 6.17
+    assert parsed[0].goal_involvement_share == 0.05
+    assert parsed[1].goal_involvement_share == 0.01
+    assert parsed[2].position == "FWD"
+    assert parsed[2].goal_involvement_share == 0.18
