@@ -3,6 +3,8 @@ from decimal import Decimal
 from typing import Literal, Optional, TypeAlias
 
 from pydantic import BaseModel, Field, computed_field, model_validator
+from typing import Literal, Optional
+from pydantic import BaseModel, Field
 
 MarketType: TypeAlias = Literal["1X2 - 2UP", "Double Chance", "Over/Under"]
 OutcomeType: TypeAlias = Literal[
@@ -33,7 +35,40 @@ class PlayerAbsence(BaseModel):
     player_rating: Optional[float] = Field(default=None, ge=0.0, le=10.0)
     replacement_quality: float = Field(default=0.55, ge=0.0, le=1.0)
 
+StakesLabel = Literal[
+    "MUST_WIN",
+    "HIGH_STAKES",
+    "NORMAL",
+    "DRAW_SUFFICES",
+    "DEAD_RUBBER",
+    "UNKNOWN",
+]
+TieFormat = Literal["LEAGUE", "CUP_SINGLE", "TWO_LEG_FIRST", "TWO_LEG_SECOND", "FRIENDLY"]
 
+
+class TeamMatchContext(BaseModel):
+    games_last_14d: Optional[int] = Field(default=None, ge=0)
+    next_match_days: Optional[int] = Field(default=None, ge=0)
+    next_match_higher_priority: bool = False  # e.g., domestic cup before derby/UCL
+    stakes: StakesLabel = "UNKNOWN"
+    games_remaining: Optional[int] = Field(default=None, ge=0)
+    points_to_target: Optional[int] = None   # negative = already clear/safe
+    rotation_risk: float = Field(default=0.0, ge=0.0, le=1.0)
+    regular_starters_dropped: Optional[int] = Field(default=None, ge=0, le=11)
+    new_manager_games: Optional[int] = Field(default=None, ge=0)
+    long_travel_flag: bool = False
+
+
+class FixtureContext(BaseModel):
+    tie_format: TieFormat = "LEAGUE"
+    aggregate_diff_home: Optional[int] = None  # home agg minus away agg entering 2nd leg
+    mutual_draw_benefit: bool = False
+    weather_or_pitch_risk: bool = False
+    context_confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    home: TeamMatchContext = Field(default_factory=TeamMatchContext)
+    away: TeamMatchContext = Field(default_factory=TeamMatchContext)
+    evidence_notes: list[str] = Field(default_factory=list)  # strictly from AIScout/manual
+    
 class TeamMetrics(BaseModel):
     name: str
     rank: int = Field(ge=1)
@@ -49,6 +84,7 @@ class TeamMetrics(BaseModel):
     avg_possession_pct: float = Field(ge=0.0, le=100.0, default=50.0)
     dropped_pts_vs_low_blocks_last_3: int = Field(ge=0, le=3, default=0)
     is_pragmatic_low_block: bool = False
+    lineup_xi: list[str] = Field(default_factory=list)
 
     # Legacy aggregate counters (kept in sync with structured absences)
     attacking_injuries: int = Field(ge=0, default=0)
@@ -118,6 +154,7 @@ class Fixture(BaseModel):
     data_quality: Literal["verified", "partial", "missing"] = "verified"
     kickoff: datetime
     is_derby: bool = False
+    context: FixtureContext = Field(default_factory=FixtureContext)
 
     home: TeamMetrics
     away: TeamMetrics

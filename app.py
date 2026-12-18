@@ -3,7 +3,6 @@ import os
 from datetime import date, datetime, timezone
 from decimal import Decimal
 from typing import Any, Literal, Optional
-from data.fotmob_lineup_client import FotMobLineupClient
 
 import pandas as pd
 import streamlit as st
@@ -12,8 +11,10 @@ from dotenv import load_dotenv
 from booker.odds_auditor import AuditedLeg, run_hostile_audit
 from booker.sportradar_client import SportradarGismoClient, resolve_event_id
 from data.availability_client import FotMobAvailabilityClient
+from data.context_client import MatchContextClient, format_context_badge
 from data.espn_fixture_client import ESPNFixtureClient
 from data.fetcher import FootballDataFetcher
+from data.fotmob_lineup_client import FotMobLineupClient
 from data.storage import load_slips, update_slip_by_id
 from engine.ai_scout import AIScout
 from engine.post_mortem import compute_post_mortem_stats, score_slip
@@ -81,6 +82,7 @@ def _build_manual_selection(
     scout: Optional[AIScout] = None,
     avail_logs: Optional[dict[str, dict[str, str]]] = None,
     espn_fixtures_pool: Optional[list[Fixture]] = None,
+    context_client: Optional[MatchContextClient] = None,
 ) -> Optional[Selection]:
     """Enriches via football-data.org, Sportradar Gismo, or ESPN pool; returns None if unlisted."""
     _ = (idx, now_utc)
@@ -135,7 +137,7 @@ def _build_manual_selection(
     if fixture is None:
         return None
 
-    # 4. Deterministic ESPN/Sportradar availability + optional AIScout synthesis with telemetry
+    # 4. Deterministic availability + match context + optional AIScout synthesis
     fm_status = "Skipped"
     if avail_client is not None:
         try:
@@ -143,6 +145,16 @@ def _build_manual_selection(
             fm_status = avail_client.last_status
         except Exception as exc:
             fm_status = f"Error: {exc}"
+
+    ctx_err = ""
+    if context_client is not None:
+        try:
+            fixture = context_client.enrich_fixture_context(
+                fixture, date_str, fetch_recent_rosters=True
+            )
+            ctx_err = context_client.last_error or ""
+        except Exception as exc:
+            ctx_err = str(exc)
 
     ai_status = "Disabled"
     if scout is not None and not fixture.fixture_id.startswith("manual_"):
@@ -157,6 +169,7 @@ def _build_manual_selection(
             "match": f"{fixture.home.name} vs {fixture.away.name}",
             "fotmob": fm_status,
             "ai_scout": ai_status,
+            "context_err": ctx_err,
         }
 
     return Selection.model_validate(
@@ -328,6 +341,7 @@ def _render_audit_results(
                     "Availability": _format_availability_badge(f),
                     "Ranks": "Manual" if is_manual else f"{f.home.rank} vs {f.away.rank}",
                     "Lineup": f"{f.home.lineup_status}/{f.away.lineup_status}",
+                    "Context": format_context_badge(f.context),
                     "Match Flow": f"{flow.script} ({flow.lambda_home}–{flow.lambda_away} Est. xG)",
                     "Top Scorelines": flow.top_scorelines or "—",
                     "Market": sel.market,
@@ -347,9 +361,6 @@ def _render_audit_results(
             st.caption(
                 "* `Mkt Fair` marked with `*` uses an approximate 5.5% margin discount because only one side's odds were passed in `MarketContext`."
             )
-        st.caption(
-            "* `Mkt Fair` marked with `*` uses an approximate 5.5% margin discount because only one side's odds were passed in `MarketContext`."
-        )
         if alarms:
             st.warning(
                 "Market Disagreement Alarm — inspect lineups, rotation, or motivation before booking: "
@@ -363,10 +374,13 @@ def _render_audit_results(
                 fx = leg.report.selection.fixture
                 flow = verdict.analyses.get(fx.fixture_id) or analyze_match_flow(fx)
                 log_entry = avail_logs.get(fx.fixture_id, {})
+                ctx_err = log_entry.get("context_err") or ""
+                ctx_suffix = f" (err: `{ctx_err}`)" if ctx_err else ""
                 st.markdown(
                     f"**{fx.home.name} vs {fx.away.name}** — "
                     f"Feed: `{log_entry.get('fotmob', 'N/A')}` | "
                     f"AI Scout: `{log_entry.get('ai_scout', 'N/A')}`  \n"
+                    f"Context (`conf={fx.context.context_confidence:.0%}`): `{format_context_badge(fx.context)}`{ctx_suffix}  \n"
                     f"Model Rationale: *{flow.script_rationale}*"
                 )
 
@@ -379,12 +393,15 @@ def _render_audit_results(
             f"Additional 24-Rule Approved Legs ({len(extra_approved)} Excluded by +EV / League Filter)"
         ):
             extra_rows = []
+            extra_used_approx = False
             for leg in extra_approved:
                 sel = leg.report.selection
                 f = sel.fixture
                 flow, p_model, p_mkt_fair, mkt_method, dis = _compute_leg_calibration(leg)
                 odds_f = float(sel.odds) if sel.odds and float(sel.odds) > 1.0 else None
                 leg_ev = (p_model * odds_f - 1.0) if odds_f else 0.0
+                if mkt_method == "approx_margin":
+                    extra_used_approx = True
                 mkt_label = (
                     f"{p_mkt_fair:.0%}" + ("*" if mkt_method == "approx_margin" else "")
                     if p_mkt_fair is not None
@@ -395,6 +412,7 @@ def _render_audit_results(
                         "Match": f"{f.home.name} vs {f.away.name}",
                         "League": f.league,
                         "Availability": _format_availability_badge(f),
+                        "Context": format_context_badge(f.context),
                         "Market": sel.market,
                         "Pick": sel.outcome,
                         "Model Prob": f"{p_model:.0%}",
@@ -410,6 +428,10 @@ def _render_audit_results(
                     }
                 )
             st.dataframe(pd.DataFrame(extra_rows), use_container_width=True, hide_index=True)
+            if extra_used_approx:
+                st.caption(
+                    "* `Mkt Fair` marked with `*` uses an approximate 5.5% margin discount because only one side's odds were passed in `MarketContext`."
+                )
 
     st.session_state["calibration_snapshots"] = cal_snaps
 
@@ -517,7 +539,7 @@ tab_auto, tab_json, tab_history, tab_pm = st.tabs(
 with tab_auto:
     st.caption(
         "Pulls live 2026 fixtures, standings, and H2H from football-data.org (12 major competitions), "
-        "Sportradar Gismo, and ESPN Soccer API, enriches ESPN/Sportradar injuries & lineups, "
+        "Sportradar Gismo, and ESPN Soccer API, enriches ESPN/FotMob lineups & match context, "
         "runs Dixon-Coles Match Flow + 24 Veteran Rules, and audits live Football.com odds."
     )
     c1, c2, c3 = st.columns(3)
@@ -535,6 +557,7 @@ with tab_auto:
         try:
             fetcher = FootballDataFetcher()
             avail_client = FotMobAvailabilityClient(fotmob_client=FotMobLineupClient())
+            context_client = MatchContextClient()
             scout = AIScout() if use_ai_scout else None
             now_utc = datetime.now(timezone.utc)
             fixtures: list[Fixture] = []
@@ -567,7 +590,9 @@ with tab_auto:
                                 v4_warning = f"v4 build_fixture: {fx_exc}"
                     v4_count = len(fixtures)
                     if not v4_warning and v4_none_count:
-                        v4_warning = f"{v4_none_count}/{len(upcoming_v4)} fixture(s) returned None from build_fixture."
+                        v4_warning = (
+                            f"{v4_none_count}/{len(upcoming_v4)} fixture(s) returned None from build_fixture."
+                        )
                 except Exception as exc:
                     v4_count = len(fixtures)
                     v4_warning = f"football-data.org: {exc}"
@@ -618,7 +643,7 @@ with tab_auto:
             if v4_warning:
                 st.warning(f"football-data.org diagnostic: {v4_warning}")
 
-            if sr_warning:
+            if sr_warning and fixtures:
                 st.caption(f"Sportradar diagnostic: {sr_warning}")
 
             if (sr_warning or espn_warning) and not fixtures:
@@ -637,7 +662,7 @@ with tab_auto:
                 avail_logs: dict[str, dict[str, str]] = {}
                 progress = st.progress(
                     0.0,
-                    text=f"Enriching availability & screening {len(fixtures)} fixtures...",
+                    text=f"Enriching availability, context & screening {len(fixtures)} fixtures...",
                 )
                 for idx, fixture in enumerate(fixtures):
                     try:
@@ -646,19 +671,36 @@ with tab_auto:
                     except Exception as exc:
                         fm_status = f"Error: {exc}"
 
+                    ctx_err = ""
+                    try:
+                        fixture = context_client.enrich_fixture_context(
+                            fixture, date_str, fetch_recent_rosters=False
+                        )
+                        ctx_err = context_client.last_error or ""
+                    except Exception as exc:
+                        ctx_err = str(exc)
+
                     sel = propose_frontier_selection(fixture)
                     ai_status = "Skipped (non-candidate)"
                     if sel is not None:
+                        try:
+                            fixture = context_client.enrich_fixture_context(
+                                fixture, date_str, fetch_recent_rosters=True
+                            )
+                            ctx_err = context_client.last_error or ""
+                        except Exception as exc:
+                            ctx_err = str(exc)
+
                         if scout is not None:
                             try:
                                 fixture, ai_summary = scout.enrich_fixture(fixture)
                                 ai_status = ai_summary
                             except Exception as exc:
                                 ai_status = f"Error: {exc}"
-                            sel = propose_frontier_selection(fixture)
                         else:
                             ai_status = "Disabled"
 
+                        sel = propose_frontier_selection(fixture)
                         if sel is not None:
                             candidates.append(sel)
 
@@ -666,6 +708,7 @@ with tab_auto:
                         "match": f"{fixture.home.name} vs {fixture.away.name}",
                         "fotmob": fm_status,
                         "ai_scout": ai_status,
+                        "context_err": ctx_err,
                     }
                     progress.progress(
                         (idx + 1) / len(fixtures),
@@ -702,7 +745,7 @@ with tab_auto:
 with tab_json:
     st.caption(
         "Paste any picks.json array to pull live Football.com odds, enrich stats from football-data.org, "
-        "Sportradar Gismo, or ESPN Soccer API, check availability, enforce Rules 12/13/21, and generate a booking code."
+        "Sportradar Gismo, or ESPN Soccer API, check availability & match context, enforce Rules 12/13/21, and generate a booking code."
     )
     raw_json = st.text_area(
         "Paste picks.json array", height=240, placeholder='[{"home": "Atalanta", ...}]'
@@ -743,6 +786,7 @@ with tab_json:
                 espn_pool = []
 
             avail_client_json = FotMobAvailabilityClient(fotmob_client=FotMobLineupClient())
+            context_client_json = MatchContextClient()
             scout_json = AIScout() if use_ai_scout_json else None
             json_avail_logs: dict[str, dict[str, str]] = {}
 
@@ -761,6 +805,7 @@ with tab_json:
                     scout=scout_json,
                     avail_logs=json_avail_logs,
                     espn_fixtures_pool=espn_pool,
+                    context_client=context_client_json,
                 )
                 if sel is None:
                     missing_items.append(item)

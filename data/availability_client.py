@@ -189,6 +189,37 @@ def _extract_event_meta_from_summary(summary: dict[str, Any]) -> dict[str, str]:
     return {"home_id": home_id, "away_id": away_id, "league_slug": league_slug}
 
 
+def _extract_espn_starter_names(summary: dict[str, Any]) -> tuple[list[str], list[str]]:
+    home_xi: list[str] = []
+    away_xi: list[str] = []
+    for r_block in _as_list(summary.get("rosters")):
+        r_dict = _as_dict(r_block)
+        side = str(r_dict.get("homeAway") or "").strip().lower()
+        names: list[str] = []
+        for p in _as_list(r_dict.get("roster")):
+            pd = _as_dict(p)
+            if pd.get("starter") is not True:
+                continue
+            athlete = _as_dict(pd.get("athlete"))
+            name = str(
+                athlete.get("displayName")
+                or athlete.get("fullName")
+                or athlete.get("name")
+                or athlete.get("shortName")
+                or pd.get("displayName")
+                or pd.get("name")
+                or ""
+            ).strip()
+            if name:
+                names.append(name)
+        if len(names) >= 11:
+            if side == "home":
+                home_xi = names[:11]
+            elif side == "away":
+                away_xi = names[:11]
+    return home_xi, away_xi
+
+
 class AvailabilityClient:
     """
     Fetches structured pre-match injury/suspension lists and T-60m confirmed starting XIs
@@ -658,12 +689,24 @@ class AvailabilityClient:
             f"{len(h_abs) + len(a_abs)} out ({h_status}/{a_status}) | {base_status}"
         )
 
+        h_xi = (
+            fixture.home.lineup_xi
+            if fixture.home.lineup_status == "CONFIRMED" and fixture.home.lineup_xi
+            else (list(fm.home_starters[:11]) if fm.home_starters else list(fixture.home.lineup_xi))
+        )
+        a_xi = (
+            fixture.away.lineup_xi
+            if fixture.away.lineup_status == "CONFIRMED" and fixture.away.lineup_xi
+            else (list(fm.away_starters[:11]) if fm.away_starters else list(fixture.away.lineup_xi))
+        )
+        
         updated_home = TeamMetrics.model_validate(
             {
                 **fixture.home.model_dump(),
                 "absences": [p.model_dump() for p in h_abs],
                 "lineup_status": h_status,
                 "confirmed_starters_count": h_count,
+                "lineup_xi": h_xi,
             }
         )
         updated_away = TeamMetrics.model_validate(
@@ -672,6 +715,7 @@ class AvailabilityClient:
                 "absences": [p.model_dump() for p in a_abs],
                 "lineup_status": a_status,
                 "confirmed_starters_count": a_count,
+                "lineup_xi": a_xi,
             }
         )
         return fixture.model_copy(update={"home": updated_home, "away": updated_away})
@@ -708,6 +752,7 @@ class AvailabilityClient:
                 )
 
         if summary and ev_id:
+            h_xi_espn, a_xi_espn = _extract_espn_starter_names(summary)
             h_abs, h_status, h_count, a_abs, a_status, a_count = self.parse_espn_summary(
                 summary,
                 home_id,
@@ -730,6 +775,7 @@ class AvailabilityClient:
                         "absences": [p.model_dump() for p in h_abs],
                         "lineup_status": h_status,
                         "confirmed_starters_count": h_count,
+                        "lineup_xi": h_xi_espn or list(fixture.home.lineup_xi)
                     }
                 )
                 updated_away = TeamMetrics.model_validate(
@@ -738,6 +784,7 @@ class AvailabilityClient:
                         "absences": [p.model_dump() for p in a_abs],
                         "lineup_status": a_status,
                         "confirmed_starters_count": a_count,
+                        "lineup_xi": a_xi_espn or list(fixture.away.lineup_xi)
                     }
                 )
                 fixture = fixture.model_copy(update={"home": updated_home, "away": updated_away})
