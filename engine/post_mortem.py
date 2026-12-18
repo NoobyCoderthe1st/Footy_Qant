@@ -1,7 +1,9 @@
 import re
+import sqlite3
 from collections import defaultdict
-from datetime import date, datetime, timedelta
-from difflib import SequenceMatcher
+from contextlib import closing
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Literal, Optional
 
 from curl_cffi import requests as cffi_requests
@@ -16,6 +18,7 @@ from data.availability_client import (
 )
 from data.cache import get_cached, set_cached
 from data.fetcher import FootballDataFetcher
+from data.storage import init_db, record_settlement
 from models.domain import LegAudit, Pick, Slip
 from utils.calibration import (
     brier_score,
@@ -23,14 +26,13 @@ from utils.calibration import (
     compute_clv,
     log_loss,
 )
-from utils.team_registry import normalize_team_name, team_similarity
-
+from utils.team_registry import canonical_pair_key, normalize_team_name, team_similarity
 
 GradeStatus = Literal["WON", "LOST", "VOID"]
 
 _ESPN_SCORE_BASE = "https://site.api.espn.com/apis/site/v2/sports/soccer"
 _VOID_STATUSES = ("POSTPONED", "CANCELED", "CANCELLED", "ABANDONED")
-_EXTRA_TIME_RE = re.compile(r"\b(AET|PEN)\b", re.IGNORECASE)
+_EXTRA_TIME_RE = re.compile(r"(?:^|[^A-Za-z])(AET|PEN|PENS)(?:$|[^A-Za-z])", re.IGNORECASE)
 
 
 def _normalize_team(name: str) -> str:
@@ -102,13 +104,13 @@ def grade_pick_from_score(pick: Pick, home_goals: int, away_goals: int) -> Grade
     return status
 
 
-def match_pick_to_finished_game(
-    pick: Pick, finished_matches: list[dict[str, Any]], threshold: float = 0.62
+def match_teams_to_finished_game(
+    home: str,
+    away: str,
+    finished_matches: list[dict[str, Any]],
+    threshold: float = 0.62,
 ) -> Optional[dict[str, Any]]:
-    """Fuzzy-matches a Pick against football-data.org FINISHED matches."""
-    target_h = _normalize_team(pick.home)
-    target_a = _normalize_team(pick.away)
-
+    """Fuzzy-matches a (home, away) pair against football-data.org FINISHED matches."""
     best_match: Optional[dict[str, Any]] = None
     best_score = 0.0
 
@@ -120,11 +122,11 @@ def match_pick_to_finished_game(
         if not h_names or not a_names:
             continue
 
-        h_score = max(team_similarity(pick.home, n) for n in h_names)
-        a_score = max(team_similarity(pick.away, n) for n in a_names)
+        h_score = max(team_similarity(home, n) for n in h_names)
+        a_score = max(team_similarity(away, n) for n in a_names)
         if h_score < 0.55 or a_score < 0.55:
             continue
-        avg_score = (h_score + a_score) / 2
+        avg_score = (h_score + a_score) / 2.0
 
         if avg_score > best_score:
             best_score = avg_score
@@ -133,6 +135,13 @@ def match_pick_to_finished_game(
     if best_match is None or best_score < threshold:
         return None
     return best_match
+
+
+def match_pick_to_finished_game(
+    pick: Pick, finished_matches: list[dict[str, Any]], threshold: float = 0.62
+) -> Optional[dict[str, Any]]:
+    """Fuzzy-matches a Pick against football-data.org FINISHED matches."""
+    return match_teams_to_finished_game(pick.home, pick.away, finished_matches, threshold=threshold)
 
 
 def _parse_score_int(val: Any) -> Optional[int]:
@@ -687,4 +696,324 @@ def compute_post_mortem_stats(slips: list[Slip]) -> dict[str, Any]:
         "clv_avg_pct": round((sum(clv_vals) / len(clv_vals)) * 100.0, 2) if clv_vals else None,
         "clv_count": len(clv_vals),
         "clv_fair_count": clv_fair_count,
+    }
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _build_date_chunks(dates: list[date], max_span_days: int = 8) -> list[tuple[str, str]]:
+    """Groups match dates into <= 9-day inclusive chunks safe for football-data.org v4."""
+    if not dates:
+        return []
+    ordered = sorted(set(dates))
+    chunks: list[tuple[str, str]] = []
+    chunk_start = ordered[0] - timedelta(days=1)
+    chunk_end = ordered[0] + timedelta(days=1)
+
+    for d in ordered[1:]:
+        target_end = d + timedelta(days=1)
+        if (target_end - chunk_start).days <= max_span_days:
+            if target_end > chunk_end:
+                chunk_end = target_end
+        else:
+            chunks.append((chunk_start.isoformat(), chunk_end.isoformat()))
+            chunk_start = d - timedelta(days=1)
+            chunk_end = target_end
+
+    chunks.append((chunk_start.isoformat(), chunk_end.isoformat()))
+    return chunks
+
+
+def settle_pending_snapshots(
+    db_path: Optional[Path] = None,
+    fetcher: Optional[FootballDataFetcher] = None,
+    sr_client: Optional[SportradarGismoClient] = None,
+    force_refresh: bool = True,
+    min_hours_after_ko: float = 2.0,
+    allow_sr_search: bool = True,
+    progress_callback: Optional[Any] = None,
+    now_utc: Optional[datetime] = None,
+    espn_cache: Optional[dict[str, list[dict[str, Any]]]] = None,
+) -> dict[str, Any]:
+    """
+    Fetches full-time 90m scores for unsettled SCREENED/BOOKED pick_snapshots and writes
+    them into the SQLite settlements table so unbooked screened picks feed backtesting.
+
+    Pass fetcher=None / sr_client=None to skip those providers (useful in offline tests).
+    Cup matches settled via extra time or penalties without regularTime scores are routed
+    to needs_review rather than polluting 90-minute calibration stats.
+    """
+    target_db = init_db(db_path, auto_migrate=(db_path is None))
+    ref_now = now_utc or datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    cutoff_sec = max(0.0, float(min_hours_after_ko)) * 3600.0
+
+    with closing(sqlite3.connect(str(target_db), timeout=15.0)) as conn:
+        conn.row_factory = sqlite3.Row
+        snap_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT match_key, home, away, kickoff, event_id, fixture_id, snapshot_at
+                FROM pick_snapshots
+                WHERE UPPER(snapshot_kind) IN ('SCREENED', 'BOOKED')
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        ]
+        settled_rows = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT match_key, home, away, kickoff, home_goals, away_goals FROM settlements"
+            ).fetchall()
+        ]
+
+    settled_exact: set[str] = set()
+    settled_by_pair: dict[tuple[str, str], list[Optional[datetime]]] = defaultdict(list)
+    for row in settled_rows:
+        if row.get("home_goals") is None or row.get("away_goals") is None:
+            continue
+        settled_exact.add(str(row["match_key"]))
+        settled_by_pair[canonical_pair_key(row["home"], row["away"])].append(
+            _parse_iso_utc(row.get("kickoff"))
+        )
+
+    # Deduplicate to one lookup entry per match_key while keeping any populated event_id/kickoff
+    unique_matches: dict[str, dict[str, Any]] = {}
+    for row in snap_rows:
+        mk = str(row["match_key"])
+        prev = unique_matches.get(mk)
+        if prev is None:
+            unique_matches[mk] = dict(row)
+        else:
+            if not prev.get("event_id") and row.get("event_id"):
+                prev["event_id"] = row["event_id"]
+            if not prev.get("kickoff") and row.get("kickoff"):
+                prev["kickoff"] = row["kickoff"]
+            if not prev.get("fixture_id") and row.get("fixture_id"):
+                prev["fixture_id"] = row["fixture_id"]
+            if str(row.get("snapshot_at") or "") > str(prev.get("snapshot_at") or ""):
+                prev["snapshot_at"] = row.get("snapshot_at")
+
+    already_settled = 0
+    not_finished_yet = 0
+    pending: list[dict[str, Any]] = []
+
+    for mk, entry in unique_matches.items():
+        home = str(entry["home"])
+        away = str(entry["away"])
+        ko_dt = _parse_iso_utc(entry.get("kickoff"))
+        snap_dt = _parse_iso_utc(entry.get("snapshot_at"))
+
+        if mk in settled_exact:
+            already_settled += 1
+            continue
+        if ko_dt is not None:
+            pair_dates = settled_by_pair.get(canonical_pair_key(home, away), [])
+            if any(
+                s_dt is not None and abs((s_dt.date() - ko_dt.date()).days) <= 1
+                for s_dt in pair_dates
+            ):
+                already_settled += 1
+                continue
+
+        ref_dt = ko_dt or snap_dt
+        if ref_dt is None or (ref_now - ref_dt).total_seconds() < cutoff_sec:
+            not_finished_yet += 1
+            continue
+
+        entry["_ref_date"] = ref_dt.date()
+        pending.append(entry)
+
+    # Batch football-data.org v4 lookups across <= 9-day windows
+    finished_v4: list[dict[str, Any]] = []
+    seen_v4_ids: set[str] = set()
+    errors: list[str] = []
+    if fetcher is not None and pending:
+        for d_from, d_to in _build_date_chunks([e["_ref_date"] for e in pending]):
+            try:
+                batch = fetcher.fetch_finished_matches_by_date_range(
+                    d_from, d_to, force_refresh=force_refresh
+                )
+                for m in batch:
+                    mid = m.get("id")
+                    if mid is not None:
+                        m_key = f"id:{mid}"
+                    else:
+                        m_key = (
+                            f"{_as_dict(m.get('homeTeam')).get('name')}|"
+                            f"{_as_dict(m.get('awayTeam')).get('name')}|"
+                            f"{m.get('utcDate')}"
+                        )
+                    if m_key not in seen_v4_ids:
+                        seen_v4_ids.add(m_key)
+                        finished_v4.append(m)
+            except Exception as exc:
+                errors.append(f"football-data.org ({d_from}..{d_to}): {exc}")
+
+    local_espn_cache: dict[str, list[dict[str, Any]]] = (
+        espn_cache if espn_cache is not None else {}
+    )
+    by_source: dict[str, int] = defaultdict(int)
+    void_skipped: list[str] = []
+    needs_review: list[str] = []
+    settled_count = 0
+    still_pending = 0
+    total = max(1, len(pending))
+
+    for idx, entry in enumerate(pending):
+        home = str(entry["home"])
+        away = str(entry["away"])
+        ko_raw = entry.get("kickoff")
+        date_str = entry["_ref_date"].isoformat()
+        label = f"{home} vs {away} ({date_str})"
+        if callable(progress_callback):
+            progress_callback(idx, total, label)
+
+        # 1. Primary: batched football-data.org v4
+        matched = match_teams_to_finished_game(home, away, finished_v4) if finished_v4 else None
+        if matched is not None:
+            score_obj = _as_dict(matched.get("score"))
+            duration = str(score_obj.get("duration") or "REGULAR").upper()
+            if duration in ("EXTRA_TIME", "PENALTY_SHOOTOUT"):
+                reg = _as_dict(score_obj.get("regularTime"))
+                hg, ag = reg.get("home"), reg.get("away")
+                if not (isinstance(hg, int) and isinstance(ag, int)):
+                    needs_review.append(f"{label} [v4 {duration} — verify 90m]")
+                    continue
+            else:
+                ft = _as_dict(score_obj.get("fullTime"))
+                hg, ag = ft.get("home"), ft.get("away")
+
+            if isinstance(hg, int) and isinstance(ag, int):
+                if record_settlement(
+                    home,
+                    away,
+                    f"{hg}-{ag}",
+                    kickoff=ko_raw,
+                    source="auto_fd_v4",
+                    db_path=target_db,
+                ):
+                    settled_count += 1
+                    by_source["auto_fd_v4"] += 1
+                continue
+
+        # 2. Secondary (stored event_id only — avoids unnecessary Football.com search calls)
+        stored_eid = str(entry.get("event_id") or "").strip() or None
+        if stored_eid and sr_client is not None:
+            try:
+                sr_res = sr_client.fetch_match_result(
+                    stored_eid, date_str, force_refresh=force_refresh
+                )
+            except Exception as exc:
+                errors.append(f"Sportradar {label}: {exc}")
+                sr_res = None
+
+            if sr_res is not None:
+                hg, ag, state = sr_res
+                if state == "VOID":
+                    void_skipped.append(f"{label} [Sportradar VOID]")
+                    continue
+                if state == "ENDED" and isinstance(hg, int) and isinstance(ag, int):
+                    if record_settlement(
+                        home,
+                        away,
+                        f"{hg}-{ag}",
+                        kickoff=ko_raw,
+                        source="auto_sportradar",
+                        db_path=target_db,
+                    ):
+                        settled_count += 1
+                        by_source["auto_sportradar"] += 1
+                    continue
+
+        # 3. Tertiary: ESPN public Soccer API (shared cache per date)
+        try:
+            espn_res = fetch_espn_final_score(
+                home,
+                away,
+                date_str,
+                espn_cache=local_espn_cache,
+                force_refresh=force_refresh,
+            )
+        except Exception as exc:
+            errors.append(f"ESPN {label}: {exc}")
+            espn_res = None
+
+        if espn_res is not None:
+            espn_state = str(espn_res.get("state") or "")
+            espn_note = str(espn_res.get("note") or "")
+            if espn_state == "VOID":
+                void_skipped.append(f"{label} [{espn_note or 'ESPN VOID'}]")
+                continue
+            hg, ag = espn_res.get("home_score"), espn_res.get("away_score")
+            if espn_state == "FINAL" and isinstance(hg, int) and isinstance(ag, int):
+                if _EXTRA_TIME_RE.search(espn_note):
+                    needs_review.append(f"{label} [{espn_note}]")
+                    continue
+                if record_settlement(
+                    home,
+                    away,
+                    f"{hg}-{ag}",
+                    kickoff=ko_raw,
+                    source="auto_espn",
+                    db_path=target_db,
+                ):
+                    settled_count += 1
+                    by_source["auto_espn"] += 1
+                continue
+
+        # 4. Last resort: Sportradar search lookup when neither v4 nor ESPN matched
+        if allow_sr_search and not stored_eid and sr_client is not None:
+            try:
+                searched_eid = resolve_event_id(home, away)
+                if searched_eid:
+                    sr_res = sr_client.fetch_match_result(
+                        searched_eid, date_str, force_refresh=force_refresh
+                    )
+                    if sr_res is not None:
+                        hg, ag, state = sr_res
+                        if state == "VOID":
+                            void_skipped.append(f"{label} [Sportradar VOID]")
+                            continue
+                        if state == "ENDED" and isinstance(hg, int) and isinstance(ag, int):
+                            if record_settlement(
+                                home,
+                                away,
+                                f"{hg}-{ag}",
+                                kickoff=ko_raw,
+                                source="auto_sportradar",
+                                db_path=target_db,
+                            ):
+                                settled_count += 1
+                                by_source["auto_sportradar"] += 1
+                            continue
+            except Exception as exc:
+                errors.append(f"Sportradar search {label}: {exc}")
+
+        still_pending += 1
+
+    if callable(progress_callback):
+        progress_callback(total, total, "Done")
+
+    return {
+        "candidates": len(pending),
+        "not_finished_yet": not_finished_yet,
+        "already_settled": already_settled,
+        "settled": settled_count,
+        "by_source": dict(by_source),
+        "still_pending": still_pending,
+        "void_skipped": void_skipped,
+        "needs_review": needs_review,
+        "errors": errors,
     }

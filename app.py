@@ -48,6 +48,12 @@ from models.domain import (
     Selection,
 )
 from utils.team_registry import canonical_pair_key, team_similarity
+from engine.post_mortem import (
+    compute_post_mortem_stats,
+    score_slip,
+    settle_pending_snapshots,
+)
+
 
 tab_auto, tab_json, tab_history, tab_pm, tab_bt = st.tabs(
     [
@@ -1217,6 +1223,59 @@ with tab_bt:
         "(expanding-window walk-forward with a 2-hour finish buffer to prevent lookahead leakage). "
         "Note: 1X2 - 2UP settled from full-time goals omits early-payout flips."
     )
+    if st.button(
+        "Settle Pending SCREENED/BOOKED Snapshots",
+        type="primary",
+        key="bt_settle_pending",
+        help="Fetches final 90m scores from football-data.org, Sportradar, and ESPN for unsettled snapshots past kickoff + 2h (including unbooked SCREENED legs).",
+    ):
+        try:
+            fetcher_bt: Optional[FootballDataFetcher] = None
+            try:
+                fetcher_bt = FootballDataFetcher()
+            except Exception:
+                fetcher_bt = None
+
+            sr_bt = SportradarGismoClient()
+            bt_prog = st.progress(0.0, text="Checking unsettled snapshots...")
+
+            def _on_bt_snap(i: int, total: int, label: str) -> None:
+                bt_prog.progress(
+                    min(1.0, i / max(1, total)),
+                    text=f"Settling {i}/{total} — {label}",
+                )
+
+            settle_res = settle_pending_snapshots(
+                fetcher=fetcher_bt,
+                sr_client=sr_bt,
+                force_refresh=True,
+                min_hours_after_ko=2.0,
+                progress_callback=_on_bt_snap,
+            )
+            bt_prog.empty()
+            st.session_state["bt_settle_result"] = settle_res
+            if settle_res["settled"] > 0:
+                st.rerun()
+        except Exception as exc:
+            st.error(f"Snapshot settlement error: {exc}")
+
+    last_settle = st.session_state.get("bt_settle_result")
+    if isinstance(last_settle, dict):
+        st.success(
+            f"Last auto-settle: **{last_settle['settled']}** / {last_settle['candidates']} eligible match(es) "
+            f"(sources: `{last_settle['by_source'] or 'none'}`, "
+            f"still pending: {last_settle['still_pending']}, "
+            f"not yet due: {last_settle['not_finished_yet']})."
+        )
+        if last_settle.get("void_skipped"):
+            st.info("Postponed/Void skipped: " + ", ".join(last_settle["void_skipped"]))
+        if last_settle.get("needs_review"):
+            st.warning(
+                "Extra-time/PEN — verify 90m regulation score manually in Post-Mortem tab: "
+                + ", ".join(last_settle["needs_review"])
+            )
+        if last_settle.get("errors"):
+            st.warning("Lookup warnings: " + " | ".join(last_settle["errors"][:5]))
     bc1, bc2 = st.columns(2)
     bt_kind = bc1.selectbox(
         "Snapshot Cohort",

@@ -1110,11 +1110,48 @@ def graded_rows_to_csv(rows: list[GradedSnapshot]) -> str:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Footy Quant walk-forward backtester")
-    parser.add_argument("--db", type=Path, default=None, help="SQLite DB path (defaults to data/footy_quant.db)")
-    parser.add_argument("--kind", choices=["SCREENED", "BOOKED", "ALL"], default="ALL")
-    parser.add_argument("--min-train", type=int, default=30)
+    parser.add_argument(
+        "--settle",
+        action="store_true",
+        help="Auto-fetch final scores for unsettled SCREENED/BOOKED snapshots before backtesting",
+    )
+    parser.add_argument(
+        "--min-hours",
+        type=float,
+        default=2.0,
+        help="Only attempt settlement for matches whose kickoff was at least this many hours ago",
+    )
     args = parser.parse_args()
+
+    if args.settle:
+        from booker.sportradar_client import SportradarGismoClient
+        from data.fetcher import FootballDataFetcher
+        from engine.post_mortem import settle_pending_snapshots
+
+        fetcher = None
+        try:
+            fetcher = FootballDataFetcher()
+        except Exception as exc:
+            print(f"football-data.org unavailable ({exc}); using ESPN/Sportradar fallbacks.")
+        sr_client = SportradarGismoClient()
+        res = settle_pending_snapshots(
+            db_path=args.db,
+            fetcher=fetcher,
+            sr_client=sr_client,
+            force_refresh=True,
+            min_hours_after_ko=args.min_hours,
+        )
+        print(
+            f"Auto-Settle    : settled={res['settled']} / candidates={res['candidates']} "
+            f"| sources={res['by_source']} | still_pending={res['still_pending']} "
+            f"| not_yet_due={res['not_finished_yet']}"
+        )
+        if res["void_skipped"]:
+            print(f"Void/Skipped   : {', '.join(res['void_skipped'])}")
+        if res["needs_review"]:
+            print(f"Needs 90m Chk  : {', '.join(res['needs_review'])}")
+        if res["errors"]:
+            print(f"Settle Errors  : {' | '.join(res['errors'][:5])}")
 
     rep = run_walk_forward_backtest(
         db_path=args.db,
