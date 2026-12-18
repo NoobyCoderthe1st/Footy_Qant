@@ -1,16 +1,278 @@
 import json
+import os
+import re
+import sqlite3
+from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Optional
+
 from models.domain import Rule, Slip
+from utils.team_registry import canonical_pair_key
 
 DEFAULT_RULES_PATH = Path("data/rules.json")
 DEFAULT_SLIPS_PATH = Path("data/slips_history.json")
+DEFAULT_DB_PATH = Path("data/footy_quant.db")
+
+_SCORE_RE = re.compile(r"^\s*(\d+)\s*[-:]\s*(\d+)\s*$")
+
+_SNAPSHOT_COLS: tuple[str, ...] = (
+    "slip_id",
+    "snapshot_at",
+    "snapshot_kind",
+    "fixture_id",
+    "event_id",
+    "match_key",
+    "kickoff",
+    "league",
+    "home",
+    "away",
+    "market",
+    "outcome",
+    "specifier",
+    "odds",
+    "opposite_odds",
+    "home_win_odds",
+    "draw_odds",
+    "away_win_odds",
+    "model_prob",
+    "market_fair_prob",
+    "mkt_method",
+    "blended_prob",
+    "blended_ev",
+    "gap",
+    "disagreement_flag",
+    "uncertainty_score",
+    "lineup_home",
+    "lineup_away",
+    "rotation_risk_home",
+    "rotation_risk_away",
+    "stakes_home",
+    "stakes_away",
+    "mutual_draw_benefit",
+    "lambda_home",
+    "lambda_away",
+    "script",
+    "rules_json",
+    "context_json",
+)
 
 
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _parse_utc(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).strip().replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _norm_spec(specifier: Optional[str]) -> str:
+    return str(specifier or "").strip().lower()
+
+
+def build_match_key(home: str, away: str, kickoff: Optional[str] = None) -> str:
+    """Canonical UTC-date match key shared across feeds, snapshots, closing lines, and settlements."""
+    h, a = canonical_pair_key(home, away)
+    dt = _parse_utc(kickoff)
+    if dt is not None:
+        return f"{h}__{a}__{dt.date().isoformat()}"
+    raw = str(kickoff or "").strip()
+    if len(raw) >= 10 and raw[4:5] == "-":
+        return f"{h}__{a}__{raw[:10]}"
+    return f"{h}__{a}"
+
+
+def get_db_path(db_path: Optional[Path] = None) -> Path:
+    if db_path is not None:
+        return Path(db_path)
+    env_override = os.getenv("FOOTY_DB_PATH", "").strip()
+    return Path(env_override) if env_override else DEFAULT_DB_PATH
+
+
+def _is_sqlite_path(filepath: Path) -> bool:
+    return filepath.suffix.lower() in {".db", ".sqlite", ".sqlite3"}
+
+
+def _resolve_backend(filepath: Optional[Path]) -> tuple[str, Path, bool]:
+    """Routes None, DEFAULT_SLIPS_PATH, and *.db/*.sqlite paths to SQLite; preserves custom *.json paths."""
+    if filepath is None:
+        return "sqlite", get_db_path(), True
+    if _is_sqlite_path(filepath):
+        return "sqlite", filepath, False
+    if filepath == DEFAULT_SLIPS_PATH:
+        return "sqlite", get_db_path(), True
+    return "json", filepath, False
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conn.execute("PRAGMA busy_timeout=5000;")
+    return conn
+
+
+def init_db(db_path: Optional[Path] = None, auto_migrate: bool = True) -> Path:
+    """Creates SQLite schema idempotently and migrates legacy slips_history.json once."""
+    target = get_db_path(db_path)
+    should_migrate = auto_migrate and (target == get_db_path())
+
+    with closing(_connect(target)) as conn:
+        with conn:
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS slips (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    booking_code TEXT,
+                    payload_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_slips_created
+                    ON slips (created_at);
+
+                CREATE TABLE IF NOT EXISTS pick_snapshots (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    slip_id TEXT,
+                    snapshot_at TEXT NOT NULL,
+                    snapshot_kind TEXT NOT NULL,
+                    fixture_id TEXT,
+                    event_id TEXT,
+                    match_key TEXT NOT NULL,
+                    kickoff TEXT,
+                    league TEXT,
+                    home TEXT NOT NULL,
+                    away TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    specifier TEXT,
+                    odds REAL,
+                    opposite_odds REAL,
+                    home_win_odds REAL,
+                    draw_odds REAL,
+                    away_win_odds REAL,
+                    model_prob REAL,
+                    market_fair_prob REAL,
+                    mkt_method TEXT,
+                    blended_prob REAL,
+                    blended_ev REAL,
+                    gap REAL,
+                    disagreement_flag INTEGER NOT NULL DEFAULT 0,
+                    uncertainty_score REAL,
+                    lineup_home TEXT,
+                    lineup_away TEXT,
+                    rotation_risk_home REAL,
+                    rotation_risk_away REAL,
+                    stakes_home TEXT,
+                    stakes_away TEXT,
+                    mutual_draw_benefit INTEGER NOT NULL DEFAULT 0,
+                    lambda_home REAL,
+                    lambda_away REAL,
+                    script TEXT,
+                    rules_json TEXT,
+                    context_json TEXT
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_snapshots_match_kind
+                    ON pick_snapshots (match_key, market, outcome, snapshot_kind, snapshot_at);
+                CREATE INDEX IF NOT EXISTS idx_snapshots_kickoff_kind
+                    ON pick_snapshots (kickoff, snapshot_kind);
+
+                CREATE TABLE IF NOT EXISTS closing_lines (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    match_key TEXT NOT NULL,
+                    event_id TEXT,
+                    kickoff TEXT,
+                    home TEXT NOT NULL,
+                    away TEXT NOT NULL,
+                    market TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    specifier TEXT NOT NULL DEFAULT '',
+                    closing_odds REAL,
+                    closing_fair_prob REAL,
+                    mkt_method TEXT,
+                    home_win_odds REAL,
+                    draw_odds REAL,
+                    away_win_odds REAL,
+                    opposite_odds REAL,
+                    captured_at TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    UNIQUE(match_key, market, outcome, specifier)
+                );
+
+                CREATE TABLE IF NOT EXISTS settlements (
+                    match_key TEXT PRIMARY KEY,
+                    home TEXT NOT NULL,
+                    away TEXT NOT NULL,
+                    kickoff TEXT,
+                    final_score TEXT NOT NULL,
+                    home_goals INTEGER,
+                    away_goals INTEGER,
+                    settled_at TEXT NOT NULL,
+                    source TEXT
+                );
+                """
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1')"
+            )
+
+            if should_migrate:
+                migrated = conn.execute(
+                    "SELECT value FROM meta WHERE key = 'json_migrated_at'"
+                ).fetchone()
+                if migrated is None and DEFAULT_SLIPS_PATH.exists():
+                    try:
+                        raw_items = json.loads(DEFAULT_SLIPS_PATH.read_text(encoding="utf-8"))
+                        if isinstance(raw_items, list):
+                            now = _now_iso()
+                            for item in raw_items:
+                                slip = Slip.model_validate(item)
+                                conn.execute(
+                                    """
+                                    INSERT OR IGNORE INTO slips (id, created_at, booking_code, payload_json, updated_at)
+                                    VALUES (?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        slip.id,
+                                        slip.created_at,
+                                        slip.booking_code,
+                                        json.dumps(slip.model_dump()),
+                                        now,
+                                    ),
+                                )
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES ('json_migrated_at', ?)",
+                            (_now_iso(),),
+                        )
+                        conn.execute("DELETE FROM meta WHERE key = 'json_migration_error'")
+                    except Exception as exc:
+                        conn.execute(
+                            "INSERT OR REPLACE INTO meta (key, value) VALUES ('json_migration_error', ?)",
+                            (str(exc)[:300],),
+                        )
+    return target
+
+
+# --- Rules (JSON config) ---
 def load_rules(filepath: Path = DEFAULT_RULES_PATH) -> list[Rule]:
     """Loads active and inactive rules from JSON. Returns [] if file does not exist."""
     if not filepath.exists():
         return []
-
     raw_items = json.loads(filepath.read_text(encoding="utf-8"))
     return [Rule.model_validate(item) for item in raw_items]
 
@@ -22,49 +284,474 @@ def save_rules(rules: list[Rule], filepath: Path = DEFAULT_RULES_PATH) -> None:
     filepath.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
-def load_slips(filepath: Path = DEFAULT_SLIPS_PATH) -> list[Slip]:
-    if not filepath.exists():
-        return []
+# --- Slips (SQLite default, JSON fallback for explicit custom *.json paths) ---
+def load_slips(filepath: Optional[Path] = None) -> list[Slip]:
+    backend, target, auto_migrate = _resolve_backend(filepath)
+    if backend == "json":
+        if not target.exists():
+            return []
+        raw_items = json.loads(target.read_text(encoding="utf-8"))
+        return [Slip.model_validate(item) for item in raw_items]
 
-    raw_items = json.loads(filepath.read_text(encoding="utf-8"))
-    return [Slip.model_validate(item) for item in raw_items]
-
-
-def save_slips(slips: list[Slip], filepath: Path = DEFAULT_SLIPS_PATH) -> None:
-    filepath.parent.mkdir(parents=True, exist_ok=True)
-    payload = [slip.model_dump() for slip in slips]
-    filepath.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-
-
-def append_slip(slip: Slip, filepath: Path = DEFAULT_SLIPS_PATH) -> None:
-    slips = load_slips(filepath)
-    slips.append(slip)
-    save_slips(slips, filepath)
+    init_db(target, auto_migrate=auto_migrate)
+    with closing(_connect(target)) as conn:
+        rows = conn.execute(
+            "SELECT payload_json FROM slips ORDER BY created_at ASC, rowid ASC"
+        ).fetchall()
+    return [Slip.model_validate(json.loads(r["payload_json"])) for r in rows]
 
 
-def find_slip_by_id(slip_id: str, filepath: Path = DEFAULT_SLIPS_PATH) -> Slip | None:
-    for slip in load_slips(filepath):
-        if slip.id == slip_id:
-            return slip
-    return None
+def save_slips(slips: list[Slip], filepath: Optional[Path] = None) -> None:
+    backend, target, auto_migrate = _resolve_backend(filepath)
+    if backend == "json":
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = [slip.model_dump() for slip in slips]
+        target.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return
+
+    init_db(target, auto_migrate=auto_migrate)
+    now = _now_iso()
+    with closing(_connect(target)) as conn:
+        with conn:
+            conn.execute("DELETE FROM slips")
+            for slip in slips:
+                conn.execute(
+                    """
+                    INSERT INTO slips (id, created_at, booking_code, payload_json, updated_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        slip.id,
+                        slip.created_at,
+                        slip.booking_code,
+                        json.dumps(slip.model_dump()),
+                        now,
+                    ),
+                )
 
 
-def delete_slip_by_id(slip_id: str, filepath: Path = DEFAULT_SLIPS_PATH) -> bool:
-    slips = load_slips(filepath)
-    remaining = [slip for slip in slips if slip.id != slip_id]
-    if len(remaining) == len(slips):
-        return False
-    save_slips(remaining, filepath)
-    return True
+def append_slip(slip: Slip, filepath: Optional[Path] = None) -> None:
+    backend, target, auto_migrate = _resolve_backend(filepath)
+    if backend == "json":
+        slips = load_slips(target)
+        slips.append(slip)
+        save_slips(slips, target)
+        return
+
+    init_db(target, auto_migrate=auto_migrate)
+    with closing(_connect(target)) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO slips (id, created_at, booking_code, payload_json, updated_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    slip.id,
+                    slip.created_at,
+                    slip.booking_code,
+                    json.dumps(slip.model_dump()),
+                    _now_iso(),
+                ),
+            )
+
+
+def find_slip_by_id(slip_id: str, filepath: Optional[Path] = None) -> Optional[Slip]:
+    backend, target, auto_migrate = _resolve_backend(filepath)
+    if backend == "json":
+        for slip in load_slips(target):
+            if slip.id == slip_id:
+                return slip
+        return None
+
+    init_db(target, auto_migrate=auto_migrate)
+    with closing(_connect(target)) as conn:
+        row = conn.execute(
+            "SELECT payload_json FROM slips WHERE id = ?", (slip_id,)
+        ).fetchone()
+    return Slip.model_validate(json.loads(row["payload_json"])) if row else None
+
+
+def delete_slip_by_id(slip_id: str, filepath: Optional[Path] = None) -> bool:
+    backend, target, auto_migrate = _resolve_backend(filepath)
+    if backend == "json":
+        slips = load_slips(target)
+        remaining = [slip for slip in slips if slip.id != slip_id]
+        if len(remaining) == len(slips):
+            return False
+        save_slips(remaining, target)
+        return True
+
+    init_db(target, auto_migrate=auto_migrate)
+    with closing(_connect(target)) as conn:
+        with conn:
+            cur = conn.execute("DELETE FROM slips WHERE id = ?", (slip_id,))
+    return cur.rowcount > 0
 
 
 def update_slip_by_id(
-    slip_id: str, updated_slip: Slip, filepath: Path = DEFAULT_SLIPS_PATH
+    slip_id: str, updated_slip: Slip, filepath: Optional[Path] = None
 ) -> bool:
-    slips = load_slips(filepath)
-    for i, slip in enumerate(slips):
-        if slip.id == slip_id:
-            slips[i] = updated_slip
-            save_slips(slips, filepath)
-            return True
-    return False
+    backend, target, auto_migrate = _resolve_backend(filepath)
+    if backend == "json":
+        slips = load_slips(target)
+        for i, slip in enumerate(slips):
+            if slip.id == slip_id:
+                slips[i] = updated_slip
+                save_slips(slips, target)
+                return True
+        return False
+
+    init_db(target, auto_migrate=auto_migrate)
+    with closing(_connect(target)) as conn:
+        with conn:
+            cur = conn.execute(
+                """
+                UPDATE slips
+                SET created_at = ?, booking_code = ?, payload_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    updated_slip.created_at,
+                    updated_slip.booking_code,
+                    json.dumps(updated_slip.model_dump()),
+                    _now_iso(),
+                    slip_id,
+                ),
+            )
+    return cur.rowcount > 0
+
+
+# --- Immutable snapshots, closing lines, and settlements ---
+def record_pick_snapshot(
+    snapshot: dict[str, Any],
+    db_path: Optional[Path] = None,
+) -> int:
+    """Appends an immutable pre-kickoff / booked / closing snapshot row and returns its id."""
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    home = str(snapshot["home"])
+    away = str(snapshot["away"])
+    kickoff = snapshot.get("kickoff")
+    match_key = str(snapshot.get("match_key") or build_match_key(home, away, kickoff))
+
+    rules_val = snapshot.get("rules_json")
+    if isinstance(rules_val, (list, dict)):
+        rules_json = json.dumps(rules_val)
+    else:
+        rules_json = rules_val
+
+    ctx_val = snapshot.get("context_json")
+    if isinstance(ctx_val, (list, dict)):
+        context_json = json.dumps(ctx_val)
+    else:
+        context_json = ctx_val
+
+    row_map: dict[str, Any] = {
+        "slip_id": snapshot.get("slip_id"),
+        "snapshot_at": str(snapshot.get("snapshot_at") or _now_iso()),
+        "snapshot_kind": str(snapshot.get("snapshot_kind") or "SCREENED").upper(),
+        "fixture_id": snapshot.get("fixture_id"),
+        "event_id": snapshot.get("event_id"),
+        "match_key": match_key,
+        "kickoff": kickoff,
+        "league": snapshot.get("league"),
+        "home": home,
+        "away": away,
+        "market": str(snapshot["market"]),
+        "outcome": str(snapshot["outcome"]),
+        "specifier": snapshot.get("specifier"),
+        "odds": snapshot.get("odds"),
+        "opposite_odds": snapshot.get("opposite_odds"),
+        "home_win_odds": snapshot.get("home_win_odds"),
+        "draw_odds": snapshot.get("draw_odds"),
+        "away_win_odds": snapshot.get("away_win_odds"),
+        "model_prob": snapshot.get("model_prob"),
+        "market_fair_prob": snapshot.get("market_fair_prob"),
+        "mkt_method": snapshot.get("mkt_method"),
+        "blended_prob": snapshot.get("blended_prob"),
+        "blended_ev": snapshot.get("blended_ev"),
+        "gap": snapshot.get("gap"),
+        "disagreement_flag": 1 if snapshot.get("disagreement_flag") else 0,
+        "uncertainty_score": snapshot.get("uncertainty_score"),
+        "lineup_home": snapshot.get("lineup_home"),
+        "lineup_away": snapshot.get("lineup_away"),
+        "rotation_risk_home": snapshot.get("rotation_risk_home"),
+        "rotation_risk_away": snapshot.get("rotation_risk_away"),
+        "stakes_home": snapshot.get("stakes_home"),
+        "stakes_away": snapshot.get("stakes_away"),
+        "mutual_draw_benefit": 1 if snapshot.get("mutual_draw_benefit") else 0,
+        "lambda_home": snapshot.get("lambda_home"),
+        "lambda_away": snapshot.get("lambda_away"),
+        "script": snapshot.get("script"),
+        "rules_json": rules_json,
+        "context_json": context_json,
+    }
+    cols_sql = ", ".join(_SNAPSHOT_COLS)
+    placeholders = ", ".join("?" for _ in _SNAPSHOT_COLS)
+    values = tuple(row_map[c] for c in _SNAPSHOT_COLS)
+
+    with closing(_connect(target)) as conn:
+        with conn:
+            cur = conn.execute(
+                f"INSERT INTO pick_snapshots ({cols_sql}) VALUES ({placeholders})",
+                values,
+            )
+            return int(cur.lastrowid)
+
+
+def list_pick_snapshots(
+    limit: int = 200,
+    snapshot_kind: Optional[str] = None,
+    match_key: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    clauses: list[str] = []
+    params: list[Any] = []
+    if snapshot_kind:
+        clauses.append("snapshot_kind = ?")
+        params.append(snapshot_kind.upper())
+    if match_key:
+        clauses.append("match_key = ?")
+        params.append(match_key)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, int(limit)))
+
+    with closing(_connect(target)) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM pick_snapshots {where_sql} ORDER BY id DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def record_closing_line(
+    home: str,
+    away: str,
+    market: str,
+    outcome: str,
+    closing_odds: Optional[float],
+    closing_fair_prob: Optional[float],
+    kickoff: Optional[str] = None,
+    specifier: Optional[str] = None,
+    event_id: Optional[str] = None,
+    mkt_method: Optional[str] = None,
+    home_win_odds: Optional[float] = None,
+    draw_odds: Optional[float] = None,
+    away_win_odds: Optional[float] = None,
+    opposite_odds: Optional[float] = None,
+    captured_at: Optional[str] = None,
+    source: str = "football_com_live",
+    force: bool = False,
+    db_path: Optional[Path] = None,
+) -> bool:
+    """
+    Stores the latest pre-kickoff closing quote per (match_key, market, outcome, specifier).
+    Returns False if skipped to protect a manual entry or earlier true pre-kickoff quote.
+    """
+    if closing_odds is None and closing_fair_prob is None:
+        return False
+
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    m_key = build_match_key(home, away, kickoff)
+    spec_key = _norm_spec(specifier)
+    cap_iso = captured_at or _now_iso()
+    cap_dt = _parse_utc(cap_iso)
+    ko_dt = _parse_utc(kickoff)
+
+    with closing(_connect(target)) as conn:
+        existing = conn.execute(
+            """
+            SELECT source, captured_at FROM closing_lines
+            WHERE match_key = ? AND market = ? AND outcome = ? AND specifier = ?
+            """,
+            (m_key, market, outcome, spec_key),
+        ).fetchone()
+
+        if existing is not None and not force:
+            if existing["source"] == "manual" and source != "manual":
+                return False
+            if ko_dt is not None and cap_dt is not None:
+                if (cap_dt - ko_dt).total_seconds() > 300:
+                    return False
+
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO closing_lines (
+                    match_key, event_id, kickoff, home, away, market, outcome, specifier,
+                    closing_odds, closing_fair_prob, mkt_method,
+                    home_win_odds, draw_odds, away_win_odds, opposite_odds,
+                    captured_at, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(match_key, market, outcome, specifier) DO UPDATE SET
+                    event_id = COALESCE(excluded.event_id, closing_lines.event_id),
+                    kickoff = COALESCE(excluded.kickoff, closing_lines.kickoff),
+                    closing_odds = excluded.closing_odds,
+                    closing_fair_prob = excluded.closing_fair_prob,
+                    mkt_method = excluded.mkt_method,
+                    home_win_odds = excluded.home_win_odds,
+                    draw_odds = excluded.draw_odds,
+                    away_win_odds = excluded.away_win_odds,
+                    opposite_odds = excluded.opposite_odds,
+                    captured_at = excluded.captured_at,
+                    source = excluded.source
+                """,
+                (
+                    m_key,
+                    event_id,
+                    kickoff,
+                    home,
+                    away,
+                    market,
+                    outcome,
+                    spec_key,
+                    closing_odds,
+                    closing_fair_prob,
+                    mkt_method,
+                    home_win_odds,
+                    draw_odds,
+                    away_win_odds,
+                    opposite_odds,
+                    cap_iso,
+                    source,
+                ),
+            )
+    return True
+
+
+def get_closing_line(
+    home: str,
+    away: str,
+    market: str,
+    outcome: str,
+    kickoff: Optional[str] = None,
+    specifier: Optional[str] = None,
+    db_path: Optional[Path] = None,
+) -> Optional[dict[str, Any]]:
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    m_key = build_match_key(home, away, kickoff)
+    spec_key = _norm_spec(specifier)
+    with closing(_connect(target)) as conn:
+        row = conn.execute(
+            """
+            SELECT * FROM closing_lines
+            WHERE match_key = ? AND market = ? AND outcome = ? AND specifier = ?
+            """,
+            (m_key, market, outcome, spec_key),
+        ).fetchone()
+    return dict(row) if row else None
+
+
+def record_settlement(
+    home: str,
+    away: str,
+    final_score: str,
+    kickoff: Optional[str] = None,
+    source: str = "post_mortem",
+    db_path: Optional[Path] = None,
+) -> bool:
+    """Stores a parsed final score for ground-truth grading of screened & booked snapshots."""
+    match = _SCORE_RE.match(str(final_score or ""))
+    if not match:
+        return False
+    h_goals, a_goals = int(match.group(1)), int(match.group(2))
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    m_key = build_match_key(home, away, kickoff)
+
+    with closing(_connect(target)) as conn:
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO settlements (
+                    match_key, home, away, kickoff, final_score, home_goals, away_goals, settled_at, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(match_key) DO UPDATE SET
+                    final_score = excluded.final_score,
+                    home_goals = excluded.home_goals,
+                    away_goals = excluded.away_goals,
+                    settled_at = excluded.settled_at,
+                    source = excluded.source
+                """,
+                (
+                    m_key,
+                    home,
+                    away,
+                    kickoff,
+                    f"{h_goals}-{a_goals}",
+                    h_goals,
+                    a_goals,
+                    _now_iso(),
+                    source,
+                ),
+            )
+    return True
+
+
+def get_storage_stats(db_path: Optional[Path] = None) -> dict[str, Any]:
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    with closing(_connect(target)) as conn:
+        slips_n = conn.execute("SELECT COUNT(*) FROM slips").fetchone()[0]
+        snaps_n = conn.execute("SELECT COUNT(*) FROM pick_snapshots").fetchone()[0]
+        screened_n = conn.execute(
+            "SELECT COUNT(*) FROM pick_snapshots WHERE snapshot_kind = 'SCREENED'"
+        ).fetchone()[0]
+        booked_n = conn.execute(
+            "SELECT COUNT(*) FROM pick_snapshots WHERE snapshot_kind = 'BOOKED'"
+        ).fetchone()[0]
+        closing_n = conn.execute("SELECT COUNT(*) FROM closing_lines").fetchone()[0]
+        settled_n = conn.execute("SELECT COUNT(*) FROM settlements").fetchone()[0]
+        mig_row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'json_migrated_at'"
+        ).fetchone()
+        err_row = conn.execute(
+            "SELECT value FROM meta WHERE key = 'json_migration_error'"
+        ).fetchone()
+
+    return {
+        "db_path": str(target),
+        "slips": int(slips_n),
+        "pick_snapshots": int(snaps_n),
+        "screened_snapshots": int(screened_n),
+        "booked_snapshots": int(booked_n),
+        "closing_lines": int(closing_n),
+        "settlements": int(settled_n),
+        "json_migrated_at": mig_row["value"] if mig_row else None,
+        "json_migration_error": err_row["value"] if err_row else None,
+    }
+
+
+def export_db_snapshot_json(db_path: Optional[Path] = None) -> str:
+    """Exports all SQLite tables into a single portable JSON string for backup/download."""
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    with closing(_connect(target)) as conn:
+        slips = [
+            json.loads(r["payload_json"])
+            for r in conn.execute(
+                "SELECT payload_json FROM slips ORDER BY created_at ASC, rowid ASC"
+            ).fetchall()
+        ]
+        snapshots = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM pick_snapshots ORDER BY id ASC").fetchall()
+        ]
+        closing_lines = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM closing_lines ORDER BY id ASC").fetchall()
+        ]
+        settlements = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM settlements ORDER BY match_key ASC").fetchall()
+        ]
+
+    return json.dumps(
+        {
+            "exported_at": _now_iso(),
+            "db_path": str(target),
+            "slips": slips,
+            "pick_snapshots": snapshots,
+            "closing_lines": closing_lines,
+            "settlements": settlements,
+        },
+        indent=2,
+    )

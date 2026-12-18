@@ -15,7 +15,15 @@ from data.context_client import MatchContextClient, format_context_badge
 from data.espn_fixture_client import ESPNFixtureClient
 from data.fetcher import FootballDataFetcher
 from data.fotmob_lineup_client import FotMobLineupClient
-from data.storage import load_slips, update_slip_by_id
+from data.storage import (
+    export_db_snapshot_json,
+    get_storage_stats,
+    list_pick_snapshots,
+    load_slips,
+    record_closing_line,
+    record_settlement,
+    update_slip_by_id,
+)
 from engine.ai_scout import AIScout
 from engine.post_mortem import compute_post_mortem_stats, score_slip
 from engine.quant_model import (
@@ -24,7 +32,12 @@ from engine.quant_model import (
     evaluate_uncertainty_adjusted_blend,
     propose_frontier_selection,
 )
-from engine.slip_builder import book_audited_legs, export_picks_json
+from engine.slip_builder import (
+    book_audited_legs,
+    export_picks_json,
+    record_audited_snapshots,
+    refresh_closing_lines_for_slips,
+)
 from models.domain import (
     AbsenceStatus,
     Fixture,
@@ -469,23 +482,12 @@ def _render_audit_results(
         ):
             try:
                 export_picks_json(legs_to_book, "picks.json")
-                code = book_audited_legs(legs_to_book, save_history=True)
+                code = book_audited_legs(
+                    legs_to_book,
+                    save_history=True,
+                    calibration_snapshots=st.session_state.get("calibration_snapshots"),
+                )
                 st.session_state["last_booking_code"] = code
-                try:
-                    snaps = st.session_state.get("calibration_snapshots", {})
-                    for s in reversed(load_slips()):
-                        if s.booking_code == code:
-                            updated_picks = []
-                            for p in s.picks:
-                                snap = snaps.get(canonical_pair_key(p.home, p.away))
-                                if snap:
-                                    updated_picks.append(p.model_copy(update=snap))
-                                else:
-                                    updated_picks.append(p)
-                            update_slip_by_id(s.id, s.model_copy(update={"picks": updated_picks}))
-                            break
-                except Exception:
-                    pass
             except Exception as exc:
                 st.error(f"Booking error: {exc}")
 
@@ -745,6 +747,12 @@ with tab_auto:
                         approved, rejected = run_hostile_audit(candidates, delay=delay_sec)
                         st.session_state["approved_legs"] = approved
                         st.session_state["rejected_legs"] = rejected
+                        try:
+                            record_audited_snapshots(
+                                approved, rejected, snapshot_kind="SCREENED"
+                            )
+                        except Exception as snap_exc:
+                            st.caption(f"Snapshot log warning: {snap_exc}")
 
         except Exception as exc:
             st.error(f"Pipeline error: {exc}")
@@ -840,6 +848,12 @@ with tab_json:
                     approved, rejected = run_hostile_audit(selections, delay=delay_sec)
                     st.session_state["approved_legs"] = approved
                     st.session_state["rejected_legs"] = rejected
+                    try:
+                        record_audited_snapshots(
+                            approved, rejected, snapshot_kind="SCREENED"
+                        )
+                    except Exception as snap_exc:
+                        st.caption(f"Snapshot log warning: {snap_exc}")
             else:
                 st.session_state["approved_legs"] = []
                 st.session_state["rejected_legs"] = []
@@ -856,6 +870,24 @@ with tab_json:
 
 # --- TAB 3: SLIP HISTORY ---
 with tab_history:
+    db_stats = get_storage_stats()
+    sc1, sc2, sc3, sc4 = st.columns(4)
+    sc1.metric("Saved Slips", db_stats["slips"])
+    sc2.metric("Screened Snapshots", db_stats["screened_snapshots"])
+    sc3.metric("Closing Lines", db_stats["closing_lines"])
+    sc4.metric("Settlements", db_stats["settlements"])
+    st.caption(f"Active DB: `{db_stats['db_path']}`")
+    if db_stats["json_migration_error"]:
+        st.warning(f"Legacy JSON migration warning: {db_stats['json_migration_error']}")
+
+    st.download_button(
+        "Download Full SQLite Backup (JSON)",
+        data=export_db_snapshot_json(),
+        file_name=f"footy_quant_backup_{date.today().isoformat()}.json",
+        mime="application/json",
+        key="db_backup_dl",
+    )
+
     slips = load_slips()
     if not slips:
         st.info("No slips booked yet. Generate a booking code to log history here.")
@@ -868,18 +900,44 @@ with tab_history:
                     hide_index=True,
                 )
 
+    snaps = list_pick_snapshots(limit=100)
+    if snaps:
+        with st.expander(f"Recent Pre-Kickoff Snapshots ({len(snaps)})"):
+            snap_cols = [
+                "snapshot_at",
+                "snapshot_kind",
+                "home",
+                "away",
+                "market",
+                "outcome",
+                "odds",
+                "model_prob",
+                "market_fair_prob",
+                "mkt_method",
+                "uncertainty_score",
+                "lineup_home",
+                "lineup_away",
+                "script",
+            ]
+            st.dataframe(
+                pd.DataFrame([{c: r.get(c) for c in snap_cols} for r in snaps]),
+                use_container_width=True,
+                hide_index=True,
+            )
+
 # --- TAB 4: AUTOMATED POST-MORTEM SCORER ---
 with tab_pm:
     st.caption(
         "Fetches full-time scores from football-data.org (with Sportradar Gismo and ESPN Soccer API fallbacks) "
-        "for your saved slips, grades every leg WON/LOST/VOID, and tracks hit rates, calibration, and CLV."
+        "for slips stored in SQLite (data/footy_quant.db), grades every leg WON/LOST/VOID, and tracks hit rates, calibration, and CLV."
     )
     slips = load_slips()
 
     if not slips:
-        st.info("No saved slips found in data/slips_history.json yet.")
+        st.info("No saved slips found in SQLite (data/footy_quant.db) yet.")
     else:
-        if st.button("Fetch Final Scores & Grade Saved Slips", type="primary", key="pm_grade_all"):
+        pm_b1, pm_b2 = st.columns(2)
+        if pm_b1.button("Fetch Final Scores & Grade Saved Slips", type="primary", key="pm_grade_all"):
             try:
                 fetcher_pm: Optional[FootballDataFetcher] = None
                 try:
@@ -904,6 +962,19 @@ with tab_pm:
                     )
                     update_slip_by_id(slip.id, scored)
 
+                    kickoff_map = {
+                        canonical_pair_key(p.home, p.away): p.kickoff for p in scored.picks
+                    }
+                    for a in scored.audits:
+                        if a.status in ("WON", "LOST") and a.final_score:
+                            record_settlement(
+                                a.home,
+                                a.away,
+                                a.final_score,
+                                kickoff=kickoff_map.get(canonical_pair_key(a.home, a.away)),
+                                source="post_mortem",
+                            )
+
                 prog_bar.empty()
                 for k in list(st.session_state.keys()):
                     if isinstance(k, str) and k.startswith(
@@ -914,6 +985,18 @@ with tab_pm:
                 st.rerun()
             except Exception as exc:
                 st.error(f"Post-mortem fetch error: {exc}")
+
+        if pm_b2.button("Refresh Closing Lines (Upcoming Pending)", key="pm_refresh_clv"):
+            with st.spinner("Capturing latest pre-kickoff Football.com closing lines..."):
+                clv_upd, clv_errs = refresh_closing_lines_for_slips(slips, delay=delay_sec)
+            if clv_upd:
+                st.success(f"Updated closing lines for {clv_upd} pending leg(s).")
+            else:
+                st.info("No eligible upcoming pending legs updated.")
+            if clv_errs:
+                st.warning("Closing-line errors: " + " | ".join(clv_errs[:5]))
+            if clv_upd:
+                st.rerun()
 
         stats = compute_post_mortem_stats(slips)
 
@@ -1056,24 +1139,62 @@ with tab_pm:
                         parsed_cf = (
                             float(new_close_fair_str) if new_close_fair_str.strip() else None
                         )
-                        updated_audit = LegAudit(
-                            home=chosen_audit.home,
-                            away=chosen_audit.away,
-                            market=chosen_audit.market,
-                            outcome=chosen_audit.outcome,
-                            final_score=new_score,
-                            status=new_status,
-                            rule_tag=new_tag,
-                            notes=new_notes,
-                            model_prob=parsed_mp,
-                            market_fair_prob=chosen_audit.market_fair_prob,
-                            closing_odds=parsed_co,
-                            closing_fair_prob=parsed_cf,
-                        )
+                        audit_kwargs: dict[str, Any] = {
+                            "home": chosen_audit.home,
+                            "away": chosen_audit.away,
+                            "market": chosen_audit.market,
+                            "outcome": chosen_audit.outcome,
+                            "final_score": new_score,
+                            "status": new_status,
+                            "rule_tag": new_tag,
+                            "notes": new_notes,
+                            "model_prob": parsed_mp,
+                            "market_fair_prob": chosen_audit.market_fair_prob,
+                            "closing_odds": parsed_co,
+                            "closing_fair_prob": parsed_cf,
+                        }
+                        if "specifier" in LegAudit.model_fields:
+                            audit_kwargs["specifier"] = getattr(chosen_audit, "specifier", None)
+                        if "event_id" in LegAudit.model_fields:
+                            audit_kwargs["event_id"] = getattr(chosen_audit, "event_id", None)
+                        updated_audit = LegAudit(**audit_kwargs)
                     except Exception as exc:
                         st.error(f"Invalid audit value: {exc}")
                     else:
                         audits[sel_idx] = updated_audit
                         update_slip_by_id(slip.id, slip.model_copy(update={"audits": audits}))
+
+                        pick_match = next(
+                            (
+                                p
+                                for p in slip.picks
+                                if canonical_pair_key(p.home, p.away)
+                                == canonical_pair_key(chosen_audit.home, chosen_audit.away)
+                            ),
+                            None,
+                        )
+                        ko_val = pick_match.kickoff if pick_match else None
+                        if parsed_co is not None or parsed_cf is not None:
+                            record_closing_line(
+                                home=chosen_audit.home,
+                                away=chosen_audit.away,
+                                market=chosen_audit.market,
+                                outcome=chosen_audit.outcome,
+                                closing_odds=parsed_co,
+                                closing_fair_prob=parsed_cf,
+                                kickoff=ko_val,
+                                specifier=pick_match.specifier if pick_match else None,
+                                source="manual",
+                                force=True,
+                            )
+                        if new_status in ("WON", "LOST") and new_score.strip():
+                            record_settlement(
+                                chosen_audit.home,
+                                chosen_audit.away,
+                                new_score,
+                                kickoff=ko_val,
+                                source="manual",
+                            )
+
                         st.success("Leg audit saved.")
                         st.rerun()
