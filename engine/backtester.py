@@ -1,3 +1,4 @@
+import os
 import argparse
 import json
 import math
@@ -1110,6 +1111,15 @@ def graded_rows_to_csv(rows: list[GradedSnapshot]) -> str:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Footy Quant walk-forward backtester")
+    parser.add_argument(
+        "--db",
+        type=Path,
+        default=None,
+        help="SQLite DB path (defaults to data/footy_quant.db)",
+    )
+    parser.add_argument("--kind", choices=["SCREENED", "BOOKED", "ALL"], default="ALL")
+    parser.add_argument("--min-train", type=int, default=30)
     parser.add_argument(
         "--settle",
         action="store_true",
@@ -1124,6 +1134,8 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.settle:
+        import os
+
         from booker.sportradar_client import SportradarGismoClient
         from data.fetcher import FootballDataFetcher
         from engine.post_mortem import settle_pending_snapshots
@@ -1140,6 +1152,7 @@ def main() -> None:
             sr_client=sr_client,
             force_refresh=True,
             min_hours_after_ko=args.min_hours,
+            allow_sr_search=os.getenv("ENABLE_SPORTRADAR_DISCOVERY", "").lower() == "true",
         )
         print(
             f"Auto-Settle    : settled={res['settled']} / candidates={res['candidates']} "
@@ -1170,6 +1183,6 @@ def main() -> None:
     print(f"Walk-Forward   : OOS N={rep.wf_oos_count} | raw={rep.wf_raw_brier} | mkt={rep.wf_mkt_brier} | blend={rep.wf_blend_brier} | scaled={rep.wf_scaled_brier}")
     print(f"Full Fit (diag): w*={rep.fitted_blend_weight} | alpha*={rep.fitted_temp_alpha} | rho*={rep.fitted_rho}")
 
-
+    
 if __name__ == "__main__":
     main()

@@ -81,6 +81,8 @@ def grade_pick(pick: Pick, home_goals: int, away_goals: int) -> tuple[GradeStatu
 
     if "over/under" in market:
         line = _extract_goal_line(pick)
+        if abs(total_goals - line) < 1e-9:
+            return "VOID", f"Goal line push ({line:g})."
         if "over" in outcome:
             return ("WON" if total_goals > line else "LOST"), ""
         if "under" in outcome:
@@ -425,7 +427,7 @@ def score_slip(
         # 1. Primary grading via football-data.org (12 major leagues)
         if matched is not None:
             ft = _as_dict(_as_dict(matched.get("score")).get("fullTime"))
-            hg, ag = ft.get("home"), ft.get("away")
+            hg, ag = _extract_score_pair(ft)
             if isinstance(hg, int) and isinstance(ag, int):
                 status, auto_note = grade_pick(pick, hg, ag)
                 updated_audits.append(
@@ -887,13 +889,13 @@ def settle_pending_snapshots(
             duration = str(score_obj.get("duration") or "REGULAR").upper()
             if duration in ("EXTRA_TIME", "PENALTY_SHOOTOUT"):
                 reg = _as_dict(score_obj.get("regularTime"))
-                hg, ag = reg.get("home"), reg.get("away")
+                hg, ag = _extract_score_pair(reg)
                 if not (isinstance(hg, int) and isinstance(ag, int)):
                     needs_review.append(f"{label} [v4 {duration} — verify 90m]")
                     continue
             else:
                 ft = _as_dict(score_obj.get("fullTime"))
-                hg, ag = ft.get("home"), ft.get("away")
+                hg, ag = _extract_score_pair(ft)
 
             if isinstance(hg, int) and isinstance(ag, int):
                 if record_settlement(
@@ -1017,3 +1019,11 @@ def settle_pending_snapshots(
         "needs_review": needs_review,
         "errors": errors,
     }
+
+
+def _extract_score_pair(node: dict[str, Any]) -> tuple[Optional[int], Optional[int]]:
+    h = node.get("home") if node.get("home") is not None else node.get("homeTeam")
+    a = node.get("away") if node.get("away") is not None else node.get("awayTeam")
+    if isinstance(h, int) and isinstance(a, int):
+        return h, a
+    return None, None
