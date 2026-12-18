@@ -238,7 +238,24 @@ def _map_fotmob_status(raw_type: str, reason_text: str) -> AbsenceStatus:
     return "OUT"
 
 
-def _parse_unavailable_list(raw_items: list[Any]) -> list[PlayerAbsence]:
+def _build_position_lookup(*raw_groups: list[Any]) -> dict[str, PlayerPosition]:
+    """Maps normalized player name -> explicit position from starters/subs/squad lists."""
+    lookup: dict[str, PlayerPosition] = {}
+    for group in raw_groups:
+        for item in group:
+            d = _as_dict(item)
+            if not _has_explicit_position(d):
+                continue
+            name = _extract_player_name(d).lower().strip()
+            if name:
+                lookup[name] = _map_fotmob_position(d)
+    return lookup
+
+
+def _parse_unavailable_list(
+    raw_items: list[Any],
+    position_lookup: Optional[dict[str, PlayerPosition]] = None,
+) -> list[PlayerAbsence]:
     absences: list[PlayerAbsence] = []
     seen: set[str] = set()
     for item in raw_items:
@@ -289,6 +306,13 @@ def _parse_unavailable_list(raw_items: list[Any]) -> list[PlayerAbsence]:
 
         pos = _map_fotmob_position(d)
         pos_known = _has_explicit_position(d)
+        pos = _map_fotmob_position(d)
+        pos_known = _has_explicit_position(d)
+        if not pos_known and position_lookup:
+            looked_up = position_lookup.get(clean_name.lower().strip())
+            if looked_up is not None:
+                pos = looked_up
+                pos_known = True
         status = _map_fotmob_status(raw_type, reason_text)
 
         if "performance" in d and player_rating is None:
@@ -455,9 +479,17 @@ def _parse_lineup_payload(
     if is_last_xi:
         h_starters = []
         a_starters = []
-        
-    h_abs = _parse_unavailable_list(_as_list(h_block.get("unavailable")))
-    a_abs = _parse_unavailable_list(_as_list(a_block.get("unavailable")))
+
+    h_pos_lookup = _build_position_lookup(
+        _as_list(h_block.get("starters")),
+        _as_list(h_block.get("subs")),
+    )
+    a_pos_lookup = _build_position_lookup(
+        _as_list(a_block.get("starters")),
+        _as_list(a_block.get("subs")),
+    )
+    h_abs = _parse_unavailable_list(_as_list(h_block.get("unavailable")), h_pos_lookup)
+    a_abs = _parse_unavailable_list(_as_list(a_block.get("unavailable")), a_pos_lookup)
 
     match_id = str(lineup.get("matchId") or url.rstrip("/").split("/")[-1])
     return FotMobLineupResult(

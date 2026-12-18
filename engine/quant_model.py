@@ -417,6 +417,21 @@ def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
     base_home = fixture.league_avg_home_goals or LEAGUE_AVG_HOME_GOALS
     base_away = fixture.league_avg_away_goals or LEAGUE_AVG_AWAY_GOALS
 
+    # Optional FotMob team-level xG/xGA blend (50% goals rate, 50% xG rate when present)
+    h_xg_f = getattr(h, "xg_for_pg", None)
+    h_xg_a = getattr(h, "xg_against_pg", None)
+    a_xg_f = getattr(a, "xg_for_pg", None)
+    a_xg_a = getattr(a, "xg_against_pg", None)
+
+    if isinstance(h_xg_f, (int, float)) and h_xg_f > 0:
+        h_att_blend = 0.50 * h_att_blend + 0.50 * float(h_xg_f)
+    if isinstance(h_xg_a, (int, float)) and h_xg_a > 0:
+        h_def = 0.50 * h_def + 0.50 * float(h_xg_a)
+    if isinstance(a_xg_f, (int, float)) and a_xg_f > 0:
+        a_att_blend = 0.50 * a_att_blend + 0.50 * float(a_xg_f)
+    if isinstance(a_xg_a, (int, float)) and a_xg_a > 0:
+        a_def = 0.50 * a_def + 0.50 * float(a_xg_a)
+        
     raw_lam_h = (h_att_blend / base_home) * (a_def / base_home) * base_home
     raw_lam_a = (a_att_blend / base_away) * (h_def / base_away) * base_away
 
