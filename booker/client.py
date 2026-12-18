@@ -8,6 +8,7 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Optional
 
+from utils.team_registry import normalize_team_name, team_similarity
 from curl_cffi import requests
 from curl_cffi.const import CurlOpt
 from curl_cffi.requests.exceptions import RequestException
@@ -330,13 +331,45 @@ def match_event_id(
     return best_id
 
 
+def _search_keywords(team_name: str) -> list[str]:
+    """Builds deduplicated clean-first search terms for Football.com's /search endpoint."""
+    raw = team_name.strip()
+    norm = normalize_team_name(raw)
+    alpha_toks = [t for t in norm.split() if not t.isdigit() and len(t) >= 3]
+    clean_no_num = " ".join(alpha_toks)
+    longest = max(alpha_toks, key=len) if alpha_toks else ""
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for cand in (clean_no_num, norm, raw, longest):
+        key = cand.lower().strip()
+        if key and key not in seen:
+            seen.add(key)
+            out.append(cand.strip())
+    return out
+
+
 def resolve_event_id(home: str, away: str) -> str:
-    """Resolves a fixture's eventId, falling back to the away team if home search fails."""
-    try:
-        return match_event_id(search_events(home), home, away)
-    except (ValueError, RuntimeError):
-        return match_event_id(search_events(away), home, away)
-    
+    """Resolves a fixture's eventId using sanitized team keywords with home/away fallback."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for kw in _search_keywords(home) + _search_keywords(away):
+        key = kw.lower()
+        if key not in seen:
+            seen.add(key)
+            candidates.append(kw)
+
+    last_err: Exception | None = None
+    for kw in candidates:
+        try:
+            return match_event_id(search_events(kw), home, away)
+        except (ValueError, RuntimeError) as exc:
+            last_err = exc
+
+    if last_err is not None:
+        raise last_err
+    raise ValueError(f"No match found for '{home} vs {away}'")   
+
 def book_picks(picks: list[dict], delay: float = 0.5) -> str:
     """Resolves each pick's market/outcome IDs and returns a live Football.com booking code."""
     selections = []

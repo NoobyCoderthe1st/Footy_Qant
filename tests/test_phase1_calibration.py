@@ -141,3 +141,17 @@ def test_post_mortem_stats_reports_brier_logloss_and_clv() -> None:
     assert stats["clv_fair_count"] == 1
     assert stats["log_loss"] is not None
     assert len(stats["calibration_buckets"]) == 2
+
+
+def test_team_registry_founding_year_and_nuremberg_alias() -> None:
+    from utils.team_registry import team_similarity
+
+    assert team_similarity("VfL Osnabruck", "VfL 1899 Osnabruck") >= 0.85
+    assert team_similarity("SC Telstar", "Telstar 1963") >= 0.85
+    assert team_similarity("1. FC Nürnberg", "1 FC Nuremberg") == 1.0
+
+    # Existing conflict guards must stay intact
+    assert team_similarity("TSV 1860 Munich", "Bayern Munich") <= 0.25
+    assert team_similarity("Ajax", "Ajax 2") <= 0.25
+    assert team_similarity("Club 1899", "Club 1904") <= 0.25
+    assert team_similarity("1. FC Nuremberg", "1. FC Nuremberg Women") <= 0.25

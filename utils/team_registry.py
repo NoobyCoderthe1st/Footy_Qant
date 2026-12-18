@@ -90,6 +90,8 @@ DEFAULT_TEAM_ALIASES: dict[str, str] = {
     "atletico madrid": "atletico madrid",
     "u craiova": "universitatea craiova",
     "universitatea craiova": "universitatea craiova",
+    "nuremberg": "nurnberg",
+    "1 nuremberg": "1 nurnberg",
 }
 
 _USER_ALIASES_CACHE: Optional[dict[str, str]] = None
@@ -167,10 +169,20 @@ def _has_club_conflict(raw_a: str, raw_b: str, norm_a: str, norm_b: str) -> bool
     # Guard numeric club prefixes like "1860 munich" vs "bayern munich"
     nums_a = {t for t in nt_a if t.isdigit()}
     nums_b = {t for t in nt_b if t.isdigit()}
+    # Guard numeric club tokens (e.g. "1860 munich" vs "bayern munich", "ajax 2" vs "ajax").
+    # Allow an optional 4-digit founding year (e.g. "VfL 1899 Osnabruck" vs "VfL Osnabruck")
+    # only when it appears on one side and all non-numeric tokens match exactly.
+    nums_a = {t for t in nt_a if t.isdigit()}
+    nums_b = {t for t in nt_b if t.isdigit()}
     if nums_a != nums_b:
-        return True
-
-    return False
+        diff = nums_a ^ nums_b
+        only_one_side = not (nums_a and nums_b)
+        non_nums_equal = (nt_a - nums_a) == (nt_b - nums_b)
+        all_founding_years = all(
+            len(t) == 4 and 1800 <= int(t) <= 2099 for t in diff
+        )
+        if not (only_one_side and non_nums_equal and all_founding_years):
+            return True
 
 
 def team_similarity(name_a: str, name_b: str) -> float:

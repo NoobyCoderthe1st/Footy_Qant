@@ -188,3 +188,31 @@ def test_match_event_id_uses_team_registry_and_blocks_variants() -> None:
     assert match_event_id(events, "F.C. København", "U Craiova") == "sr:match:3"
     with pytest.raises(ValueError):
         match_event_id(events, "Manchester United", "Chelsea")
+
+
+def test_resolve_event_id_sanitizes_keywords_for_nuremberg_osnabruck(monkeypatch) -> None:
+    import booker.client as bc
+
+    seen_keywords: list[str] = []
+
+    def fake_search(kw: str) -> list[dict]:
+        seen_keywords.append(kw)
+        if kw == "nurnberg":
+            return [
+                {
+                    "eventId": "sr:match:nurn",
+                    "homeTeamName": "1 FC Nuremberg",
+                    "awayTeamName": "VfL 1899 Osnabruck",
+                },
+                {
+                    "eventId": "sr:match:women",
+                    "homeTeamName": "1. FC Nuremberg",
+                    "awayTeamName": "Werder Bremen",
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(bc, "search_events", fake_search)
+    eid = bc.resolve_event_id("1. FC Nürnberg", "VfL Osnabruck")
+    assert eid == "sr:match:nurn"
+    assert seen_keywords == ["nurnberg"]
