@@ -48,17 +48,21 @@ TieFormat = Literal["LEAGUE", "CUP_SINGLE", "TWO_LEG_FIRST", "TWO_LEG_SECOND", "
 
 class TeamMatchContext(BaseModel):
     games_last_14d: Optional[int] = Field(default=None, ge=0)
+    games_last_7d: Optional[int] = Field(default=None, ge=0)
     next_match_days: Optional[int] = Field(default=None, ge=0)
-    next_match_higher_priority: bool = False  # e.g., domestic cup before derby/UCL
+    next_match_higher_priority: bool = False
+    next_match_label: str = ""
     stakes: StakesLabel = "UNKNOWN"
     games_remaining: Optional[int] = Field(default=None, ge=0)
-    points_to_target: Optional[int] = None   # negative = already clear/safe
+    points_to_target: Optional[int] = None
     rotation_risk: float = Field(default=0.0, ge=0.0, le=1.0)
     regular_starters_dropped: Optional[int] = Field(default=None, ge=0, le=11)
+    unexplained_drops: Optional[int] = Field(default=None, ge=0, le=11)
+    history_matches_checked: int = Field(default=0, ge=0)
     new_manager_games: Optional[int] = Field(default=None, ge=0)
     long_travel_flag: bool = False
 
-
+    
 class FixtureContext(BaseModel):
     tie_format: TieFormat = "LEAGUE"
     aggregate_diff_home: Optional[int] = None  # home agg minus away agg entering 2nd leg
