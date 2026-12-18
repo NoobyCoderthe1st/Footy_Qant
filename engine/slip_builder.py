@@ -99,6 +99,7 @@ def _build_snapshot_payload(
     snapshot_kind: str,
     slip_id: Optional[str] = None,
     snap_override: Optional[dict[str, Any]] = None,
+    now_utc: Optional[datetime] = None,
 ) -> dict[str, Any]:
     sel = leg.report.selection
     fx = sel.fixture
@@ -149,7 +150,11 @@ def _build_snapshot_payload(
 
     return {
         "slip_id": slip_id,
-        "snapshot_at": datetime.now(timezone.utc).isoformat(),
+        "snapshot_at": (
+            (now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc))
+            if now_utc is not None
+            else datetime.now(timezone.utc)
+        ).isoformat(),
         "snapshot_kind": snapshot_kind.upper(),
         "fixture_id": fx.fixture_id,
         "event_id": event_id,
@@ -195,23 +200,28 @@ def record_audited_snapshots(
     snapshot_kind: str = "SCREENED",
     closing_window_mins: int = 90,
     db_path: Optional[Path] = None,
+    now_utc: Optional[datetime] = None,
 ) -> int:
     """
     Persists immutable pre-kickoff snapshots for every audited leg (including vetoed legs
     with live odds) to prevent selection bias in later calibration and backtesting.
     Also upserts closing_lines only when kickoff is within [-5m, +closing_window_mins].
     """
-    now_utc = datetime.now(timezone.utc)
+    ref_now = (
+        (now_utc.astimezone(timezone.utc) if now_utc.tzinfo else now_utc.replace(tzinfo=timezone.utc))
+        if now_utc is not None
+        else datetime.now(timezone.utc)
+    )
     count = 0
     for leg in list(approved) + list(rejected):
-        snap = _build_snapshot_payload(leg, snapshot_kind=snapshot_kind)
+        snap = _build_snapshot_payload(leg, snapshot_kind=snapshot_kind, now_utc=ref_now)
         record_pick_snapshot(snap, db_path=db_path)
         count += 1
 
         if snap["odds"] is not None and snap["market_fair_prob"] is not None:
             ko = leg.report.selection.fixture.kickoff
             ko_utc = ko.astimezone(timezone.utc) if ko.tzinfo else ko.replace(tzinfo=timezone.utc)
-            mins_to_ko = (ko_utc - now_utc).total_seconds() / 60.0
+            mins_to_ko = (ko_utc - ref_now).total_seconds() / 60.0
             if -5.0 <= mins_to_ko <= float(closing_window_mins):
                 record_closing_line(
                     home=snap["home"],
