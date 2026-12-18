@@ -84,6 +84,10 @@ def scan_weekend_slate(
     clean_dates = [d.strip()[:10] for d in dates if d and d.strip()]
     warnings: list[str] = []
 
+    from data.fotmob_xg_client import FotMobXGClient
+
+    xg_client = FotMobXGClient() if not injected_clients else None
+
     if not injected_clients:
         if fetcher is None:
             try:
@@ -179,6 +183,12 @@ def scan_weekend_slate(
                 fx = avail_client.enrich_fixture_availability(fx, d_str)
             except Exception as exc:
                 warnings.append(f"avail {label}: {exc}")
+
+        if xg_client is not None:
+            try:
+                fx = xg_client.enrich_fixture_xg(fx)
+            except Exception as exc:
+                warnings.append(f"xG {label}: {exc}")
 
         if enrich_context and context_client is not None:
             try:

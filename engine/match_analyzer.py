@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from math import fsum
 from typing import Any, Callable, Literal, Optional
 
+from pydantic import BaseModel, ConfigDict, Field
 from data.availability_client import FotMobAvailabilityClient
 from data.context_client import MatchContextClient
 from data.espn_fixture_client import ESPNFixtureClient
@@ -539,6 +540,20 @@ def analyze_any_match(
             fx = avail.enrich_fixture_availability(fx, date_str)
         except Exception as exc:
             warnings.append(f"Availability enrichment failed: {exc}")
+
+    if enrich_availability:
+        try:
+            avail = FotMobAvailabilityClient(fotmob_client=FotMobLineupClient())
+            fx = avail.enrich_fixture_availability(fx, date_str)
+        except Exception as exc:
+            warnings.append(f"Availability enrichment failed: {exc}")
+
+    try:
+        from data import fotmob_xg_client
+
+        fx = fotmob_xg_client.enrich_fixture_xg(fotmob_xg_client.FotMobXGClient(), fx)
+    except Exception as exc:
+        warnings.append(f"xG enrichment failed: {exc}")
 
     if enrich_context:
         try:
