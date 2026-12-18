@@ -13,3 +13,7 @@ data/*.db-shm
 
 __pycache__/
 *.pyc
+
+data/cache/
+
+data/cache/
