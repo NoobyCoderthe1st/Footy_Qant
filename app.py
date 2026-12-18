@@ -1,6 +1,6 @@
 import json
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal, Optional
 
@@ -8,6 +8,10 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
+from booker.client import create_booking_code, fetch_match_quotes
+from engine.match_analyzer import analyze_any_match, parse_match_query
+from engine.mega_slip_builder import build_mega_slip
+from engine.weekend_scanner import scan_weekend_slate
 from engine.backtester import graded_rows_to_csv, run_walk_forward_backtest
 from booker.odds_auditor import AuditedLeg, run_hostile_audit
 from booker.sportradar_client import SportradarGismoClient, resolve_event_id
@@ -26,7 +30,6 @@ from data.storage import (
     update_slip_by_id,
 )
 from engine.ai_scout import AIScout
-from engine.post_mortem import compute_post_mortem_stats, score_slip
 from engine.quant_model import (
     analyze_match_flow,
     build_5x_verdict_slip,
@@ -55,15 +58,6 @@ from engine.post_mortem import (
 )
 
 
-tab_auto, tab_json, tab_history, tab_pm, tab_bt = st.tabs(
-    [
-        "Auto-Scout Pipeline",
-        "Paste JSON & Live Audit",
-        "Slip History",
-        "Post-Mortem Scorer",
-        "Walk-Forward Backtest",
-    ]
-)
 
 load_dotenv(override=False)
 
@@ -565,8 +559,16 @@ with st.sidebar:
     st.write(f"Gemini AI Scout: {'Connected' if gemini_ready else 'Missing key'}")
 
 
-tab_auto, tab_json, tab_history, tab_pm = st.tabs(
-    ["Auto-Scout Pipeline", "Paste JSON & Live Audit", "Slip History", "Post-Mortem Scorer"]
+tab_auto, tab_json, tab_history, tab_pm, tab_bt, tab_analyze, tab_mega = st.tabs(
+    [
+        "Auto-Scout Pipeline",
+        "Paste JSON & Live Audit",
+        "Slip History",
+        "Post-Mortem Scorer",
+        "Walk-Forward Backtest",
+        "Match Analyzer",
+        "Weekend Mega-Slip",
+    ]
 )
 
 # --- TAB 1: FULL AUTO-SCOUT PIPELINE ---
@@ -1252,6 +1254,7 @@ with tab_bt:
                 sr_client=sr_bt,
                 force_refresh=True,
                 min_hours_after_ko=2.0,
+                allow_sr_search=os.getenv("ENABLE_SPORTRADAR_DISCOVERY", "").lower() == "true",
                 progress_callback=_on_bt_snap,
             )
             bt_prog.empty()
@@ -1405,3 +1408,320 @@ with tab_bt:
             mime="text/csv",
             key="bt_csv_dl",
         )
+
+
+# --- TAB 6: ANY-MATCH ANALYZER ---
+with tab_analyze:
+    st.subheader("Any-Match Analyzer (Dixon-Coles + Market-Anchored Blend)")
+    st.caption(
+        "Analyzes any fixture across football-data.org and ESPN (even below the 72% slip floor), "
+        "pulls FotMob lineups/context + live Football.com multi-market odds, and separates "
+        "Most Likely Outcome from Best EV Play."
+    )
+    ma1, ma2, ma3 = st.columns([2.2, 1.0, 1.0])
+    ma_query = ma1.text_input(
+        "Fixture",
+        placeholder="e.g. Lecce vs Inter  or  Arsenal v Man Utd",
+        key="ma_query",
+    )
+    ma_date = ma2.date_input("Match Date", value=date.today(), key="ma_date")
+    ma_weight = ma3.slider(
+        "Model Weight (w)",
+        0.0,
+        1.0,
+        0.30,
+        0.05,
+        help="Default 0.30 (30% Dixon-Coles / 70% power-devigged market). Update to w* once backtester hits N >= 30.",
+        key="ma_weight",
+    )
+    mc1, mc2, mc3 = st.columns(3)
+    ma_avail = mc1.checkbox("FotMob Lineups & Absences", value=True, key="ma_avail")
+    ma_ctx = mc2.checkbox("Match Context (Congestion/Stakes)", value=True, key="ma_ctx")
+    ma_odds = mc3.checkbox("Live Football.com Odds", value=True, key="ma_odds")
+
+    if st.button("Analyze Match", type="primary", key="ma_run"):
+        try:
+            home_q, away_q = parse_match_query(ma_query)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            with st.spinner(f"Resolving and modeling {home_q} vs {away_q}..."):
+                q_fn = (
+                    (lambda fx: fetch_match_quotes(fx.home.name, fx.away.name))
+                    if ma_odds
+                    else None
+                )
+                analysis, warns = analyze_any_match(
+                    home_q,
+                    away_q,
+                    ma_date.isoformat(),
+                    quote_fn=q_fn,
+                    model_weight=ma_weight,
+                    enrich_availability=ma_avail,
+                    enrich_context=ma_ctx,
+                )
+            st.session_state["ma_result"] = (analysis, warns)
+
+    if "ma_result" in st.session_state:
+        analysis, warns = st.session_state["ma_result"]
+        for w in warns:
+            st.warning(w)
+        if analysis is not None:
+            fx = analysis.fixture
+            st.markdown(
+                f"### {fx.home.name} vs {fx.away.name} — {fx.league}  "
+                f"(`{fx.kickoff.isoformat()[:16]}Z` | Lineups: `{fx.home.lineup_status}/{fx.away.lineup_status}`)"
+            )
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric(
+                "Est. xG (λH / λA)",
+                f"{analysis.lambda_home:.2f} / {analysis.lambda_away:.2f}",
+                f"Total {analysis.expected_total_goals:.2f}",
+            )
+            k2.metric(
+                "Most Likely 1X2",
+                analysis.most_likely_1x2.outcome if analysis.most_likely_1x2 else "—",
+                f"{analysis.most_likely_1x2.best_prob * 100:.1f}%"
+                if analysis.most_likely_1x2
+                else None,
+            )
+            k3.metric(
+                "Most Likely Market",
+                f"{analysis.most_likely_market.market}: {analysis.most_likely_market.outcome}"
+                if analysis.most_likely_market
+                else "—",
+                f"{analysis.most_likely_market.best_prob * 100:.1f}%"
+                if analysis.most_likely_market
+                else None,
+            )
+            k4.metric(
+                "Best EV Play",
+                f"{analysis.best_ev_play.outcome} @ {analysis.best_ev_play.odds:.2f}"
+                if analysis.best_ev_play and analysis.best_ev_play.odds is not None
+                else "No odds",
+                f"{analysis.best_ev_play.ev * 100:+.1f}% EV | Conf: {analysis.confidence}"
+                if analysis.best_ev_play and analysis.best_ev_play.ev is not None
+                else f"Conf: {analysis.confidence}",
+            )
+
+            sc_str = " | ".join(
+                f"**{sc}** ({p * 100:.1f}%)" for sc, p in analysis.top_scorelines
+            )
+            st.markdown(f"**Top 5 Exact Scorelines:** {sc_str}")
+            if analysis.rationale:
+                st.caption(analysis.rationale)
+
+            rows = [
+                {
+                    "Market": e.market,
+                    "Outcome": e.outcome,
+                    "Odds": f"{e.odds:.2f}" if e.odds is not None else "—",
+                    "Model %": f"{e.model_prob * 100:.1f}%",
+                    "Fair Mkt %": f"{e.market_fair_prob * 100:.1f}%"
+                    if e.market_fair_prob is not None
+                    else "—",
+                    "Blend %": f"{e.blended_prob * 100:.1f}%"
+                    if e.blended_prob is not None
+                    else "—",
+                    "EV": f"{e.ev * 100:+.1f}%" if e.ev is not None else "—",
+                    "Gap": f"{e.gap * 100:+.1f}%" if e.gap is not None else "—",
+                    "De-Vig": e.devig_method,
+                    "Alarm": "⚠️" if e.disagreement_flag else "",
+                }
+                for e in sorted(analysis.evaluations, key=lambda x: -x.best_prob)
+            ]
+            st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+
+
+# --- TAB 7: WEEKEND MEGA-SLIP BUILDER (100x - 1,000x+) ---
+with tab_mega:
+    st.subheader("Weekend Mega-Slip Builder (100x–1,000x+)")
+    st.caption(
+        "Stage 1 scans upcoming fixtures (football-data.org + ESPN) into a cached pool; "
+        "Stage 2 optimizes target odds instantaneously (max 1 leg per match, 50-selection Football.com cap). "
+        "Note: free-tier feeds cover major/listed leagues (~60–150 fixtures), not every global match."
+    )
+    days_to_sat = (5 - date.today().weekday()) % 7
+    default_sat = date.today() + timedelta(days=days_to_sat)
+
+    d1, d2, d3, d4 = st.columns([1.1, 1.1, 1.0, 1.0])
+    ms_date1 = d1.date_input("Primary Date (e.g. Saturday)", value=default_sat, key="ms_date1")
+    ms_use_day2 = d2.checkbox("Include 2nd Day (Sunday)", value=True, key="ms_use_day2")
+    ms_date2 = d2.date_input(
+        "2nd Date",
+        value=default_sat + timedelta(days=1),
+        disabled=not ms_use_day2,
+        key="ms_date2",
+    )
+    ms_shortlist = d3.slider("Max Fixtures to Scan", 15, 150, 60, 5, key="ms_shortlist")
+    ms_weight = d4.slider("Model Weight (w)", 0.0, 1.0, 0.30, 0.05, key="ms_weight")
+
+    s1, s2, s3 = st.columns(3)
+    ms_avail = s1.checkbox("FotMob Lineups & Absences", value=True, key="ms_avail")
+    ms_ctx = s2.checkbox("Match Context (Slower)", value=False, key="ms_ctx")
+    ms_delay = s3.slider("Football.com Delay (s)", 0.25, 1.50, 0.45, 0.05, key="ms_delay")
+
+    if st.button("1. Scan Weekend Pool", type="primary", key="ms_scan"):
+        scan_dates = [ms_date1.isoformat()]
+        if ms_use_day2 and ms_date2.isoformat() != ms_date1.isoformat():
+            scan_dates.append(ms_date2.isoformat())
+
+        pbar = st.progress(0.0, text="Discovering fixtures...")
+
+        def _prog(i: int, total: int, label: str) -> None:
+            frac = min(1.0, max(0.0, i / max(1, total)))
+            pbar.progress(frac, text=f"Scanning {i}/{total}: {label}")
+
+        scan_res = scan_weekend_slate(
+            dates=scan_dates,
+            max_shortlist=ms_shortlist,
+            delay_sec=ms_delay,
+            model_weight=ms_weight,
+            enrich_availability=ms_avail,
+            enrich_context=ms_ctx,
+            progress_callback=_prog,
+        )
+        pbar.empty()
+        st.session_state["ms_scan_res"] = scan_res
+        st.session_state.pop("ms_booking", None)
+
+    if "ms_scan_res" in st.session_state:
+        scan_res = st.session_state["ms_scan_res"]
+        st.success(
+            f"Scanned **{scan_res.discovered_count}** fixture(s) → "
+            f"**{scan_res.quoted_count}** with live Football.com quotes "
+            f"(**{len(scan_res.leg_pool)}** candidate legs, {scan_res.unquoted_count} unlisted)."
+        )
+        if scan_res.warnings:
+            with st.expander(f"Scan Warnings ({len(scan_res.warnings)})"):
+                for w in scan_res.warnings[:40]:
+                    st.write(f"- {w}")
+
+        st.markdown("#### 2. Build & Rank Target-Odds Slip (Instant Re-Optimize)")
+        o1, o2, o3, o4 = st.columns(4)
+        ms_target = o1.number_input(
+            "Target Total Odds",
+            min_value=2.0,
+            max_value=50000.0,
+            value=100.0,
+            step=25.0,
+            key="ms_target",
+        )
+        ms_mode = o2.selectbox(
+            "Ranking Mode",
+            ["max_hit_prob", "max_ev", "safest_legs"],
+            format_func=lambda m: {
+                "max_hit_prob": "Max Slip Hit Prob (Recommended)",
+                "max_ev": "Max EV Growth Rate",
+                "safest_legs": "Highest Single-Leg Prob (High Vig Drag)",
+            }[m],
+            key="ms_mode",
+        )
+        ms_min_odds = o3.number_input(
+            "Min Leg Odds (1.20 for Multibet Bonus)",
+            min_value=1.01,
+            max_value=5.0,
+            value=1.20,
+            step=0.05,
+            key="ms_min_odds",
+        )
+        ms_max_legs = o4.slider("Max Legs", 2, 50, 30, 1, key="ms_max_legs")
+
+        f1, f2, f3 = st.columns(3)
+        ms_min_prob = f1.slider("Min Leg Prob (%)", 0, 90, 40, 5, key="ms_min_prob") / 100.0
+        ms_max_unc = f2.slider("Max Uncertainty (%)", 20, 100, 100, 5, key="ms_max_unc") / 100.0
+        ms_excl_dis = f3.checkbox(
+            "Exclude ≥10% Disagreement Alarms", value=True, key="ms_excl_dis"
+        )
+
+        slip = build_mega_slip(
+            scan_res.leg_pool,
+            target_odds=float(ms_target),
+            mode=ms_mode,
+            max_legs=int(ms_max_legs),
+            min_leg_odds=float(ms_min_odds),
+            min_leg_prob=ms_min_prob,
+            max_uncertainty=ms_max_unc if ms_max_unc < 1.0 else None,
+            exclude_disagreements=ms_excl_dis,
+        )
+
+        for w in slip.warnings:
+            st.warning(w)
+
+        r1, r2, r3, r4 = st.columns(4)
+        r1.metric("Built Total Odds", f"{slip.total_odds:,.2f}x", f"{len(slip.legs)} leg(s)")
+        r2.metric(
+            "Est. Hit Probability",
+            f"{slip.combined_prob * 100:.4f}%",
+            f"~1 in {round(1.0 / slip.combined_prob):,}" if slip.combined_prob > 0 else None,
+        )
+        r3.metric(
+            "Vig Retention",
+            f"{slip.est_vig_retention * 100:.1f}%"
+            if slip.est_vig_retention is not None
+            else "—",
+        )
+        r4.metric(
+            "Expected Return",
+            f"{slip.expected_return:.2f}x",
+            f"{(slip.expected_return - 1.0) * 100:+.1f}% EV",
+        )
+
+        if slip.legs:
+            slip_rows = [
+                {
+                    "#": i + 1,
+                    "Match": f"{c.home} vs {c.away}",
+                    "League": c.league,
+                    "Kickoff (UTC)": c.kickoff[:16].replace("T", " "),
+                    "Market": c.market,
+                    "Pick": c.outcome,
+                    "Odds": f"{c.odds:.2f}",
+                    "Prob %": f"{c.prob * 100:.1f}%",
+                    "Fair %": f"{c.fair_prob * 100:.1f}%" if c.fair_prob is not None else "—",
+                    "EV": f"{c.ev * 100:+.1f}%",
+                    "Lineup": c.lineup_status,
+                }
+                for i, c in enumerate(slip.legs)
+            ]
+            st.dataframe(pd.DataFrame(slip_rows), use_container_width=True, hide_index=True)
+
+            bookable = [c.order_payload for c in slip.legs if c.order_payload]
+            slip_sig = tuple((c.match_key, c.market, c.outcome) for c in slip.legs)
+            if len(bookable) < len(slip.legs):
+                st.caption(
+                    f"{len(slip.legs) - len(bookable)} leg(s) lacked a booking payload and will be skipped."
+                )
+            if bookable and st.button(
+                f"Generate Football.com Booking Code ({len(bookable)} Legs)",
+                key="ms_book",
+            ):
+                try:
+                    code = create_booking_code(bookable)
+                    st.session_state["ms_booking"] = (slip_sig, code)
+                except Exception as exc:
+                    st.error(f"Booking failed: {exc}")
+
+            saved_booking = st.session_state.get("ms_booking")
+            if saved_booking and saved_booking[0] == slip_sig:
+                st.success(
+                    f"Booking Code: `{saved_booking[1]}` (verify live odds on Football.com before placing)"
+                )
+
+        if slip.ranked_pool:
+            with st.expander(f"Top 25 Ranked Matches in Pool (1 Best Leg/Match, mode={ms_mode})"):
+                pool_rows = [
+                    {
+                        "Rank": i + 1,
+                        "Match": f"{c.home} vs {c.away}",
+                        "League": c.league,
+                        "Market": c.market,
+                        "Pick": c.outcome,
+                        "Odds": f"{c.odds:.2f}",
+                        "Prob %": f"{c.prob * 100:.1f}%",
+                        "EV": f"{c.ev * 100:+.1f}%",
+                        "Lineup": c.lineup_status,
+                    }
+                    for i, c in enumerate(slip.ranked_pool[:25])
+                ]
+                st.dataframe(pd.DataFrame(pool_rows), use_container_width=True, hide_index=True)

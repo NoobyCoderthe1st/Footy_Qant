@@ -251,6 +251,123 @@ def extract_opposite_odds(
     return None
 
 
+def _parse_ou_line(specifier: str | None) -> str | None:
+    """Extracts normalized '1.5' / '2.5' / '3.5' from a Sportradar total specifier."""
+    import re
+
+    spec = str(specifier or "").strip().lower()
+    m = re.fullmatch(r"total=(\d+(?:\.\d+)?)", spec)
+    if not m:
+        return None
+    line_str = f"{float(m.group(1)):g}"
+    return line_str if line_str in ("1.5", "2.5", "3.5") else None
+
+
+def extract_market_quotes(event_id: str, markets: list[dict]) -> list:
+    """
+    Extracts normalized MarketQuote objects across 1X2, Double Chance, Draw No Bet,
+    Over/Under (1.5/2.5/3.5), and BTTS (GG/NG) with booking-ready order_payload dicts.
+    """
+    from engine.match_analyzer import MarketQuote
+
+    quotes: dict[tuple[str, str], MarketQuote] = {}
+
+    for market in markets:
+        m_name = (market.get("desc") or market.get("name") or "").strip().lower()
+        m_spec = market.get("specifier")
+        m_spec_str = str(m_spec or "").strip()
+        m_id = market.get("id")
+        if m_id is None:
+            continue
+
+        ou_line: str | None = None
+        if m_name == "1x2" and not m_spec_str:
+            canon_market = "1X2"
+        elif m_name == "double chance" and not m_spec_str:
+            canon_market = "Double Chance"
+        elif m_name == "draw no bet" and not m_spec_str:
+            canon_market = "Draw No Bet"
+        elif m_name == "over/under":
+            ou_line = _parse_ou_line(m_spec_str)
+            if not ou_line:
+                continue
+            canon_market = "Over/Under"
+        elif m_name in ("gg/ng", "both teams to score", "btts") and not m_spec_str:
+            canon_market = "BTTS"
+        else:
+            continue
+
+        for outcome in market.get("outcomes") or []:
+            if outcome.get("isActive") in (0, "0", False):
+                continue
+            o_id = outcome.get("id")
+            o_desc = (outcome.get("desc") or "").strip().lower()
+            odds_dec = _to_decimal(outcome.get("odds"))
+            if o_id is None or odds_dec is None or float(odds_dec) <= 1.01:
+                continue
+
+            canon_outcome: str | None = None
+            if canon_market == "1X2":
+                if o_desc in ("home", "1"):
+                    canon_outcome = "Home"
+                elif o_desc in ("draw", "x"):
+                    canon_outcome = "Draw"
+                elif o_desc in ("away", "2"):
+                    canon_outcome = "Away"
+            elif canon_market == "Double Chance":
+                if o_desc in ("home or draw", "1x"):
+                    canon_outcome = "Home or Draw"
+                elif o_desc in ("draw or away", "x2"):
+                    canon_outcome = "Draw or Away"
+                elif o_desc in ("home or away", "12"):
+                    canon_outcome = "Home or Away"
+            elif canon_market == "Draw No Bet":
+                if o_desc in ("home", "1"):
+                    canon_outcome = "Home"
+                elif o_desc in ("away", "2"):
+                    canon_outcome = "Away"
+            elif canon_market == "Over/Under" and ou_line is not None:
+                if o_desc in (f"over {ou_line}", "over"):
+                    canon_outcome = f"Over {ou_line}"
+                elif o_desc in (f"under {ou_line}", "under"):
+                    canon_outcome = f"Under {ou_line}"
+            elif canon_market == "BTTS":
+                if o_desc in ("yes", "gg"):
+                    canon_outcome = "Yes"
+                elif o_desc in ("no", "ng"):
+                    canon_outcome = "No"
+
+            if not canon_outcome or (canon_market, canon_outcome) in quotes:
+                continue
+
+            order_payload = {
+                "eventId": event_id,
+                "marketId": str(m_id),
+                "specifier": m_spec,
+                "outcomeId": str(o_id),
+            }
+            opp_dec = extract_opposite_odds(markets, order_payload)
+            opp_float = float(opp_dec) if opp_dec is not None and float(opp_dec) > 1.0 else None
+
+            quotes[(canon_market, canon_outcome)] = MarketQuote(
+                market=canon_market,
+                outcome=canon_outcome,
+                odds=float(odds_dec),
+                opposite_odds=opp_float,
+                specifier=m_spec,
+                order_payload=order_payload,
+            )
+
+    return list(quotes.values())
+
+
+def fetch_match_quotes(home: str, away: str) -> list:
+    """Resolves Football.com eventId and returns normalized multi-market quotes."""
+    event_id = resolve_event_id(home, away)
+    markets = fetch_event_markets(event_id)
+    return extract_market_quotes(event_id, markets)
+
+
 # Bottom of booker.py — append these two functions
 def create_booking_code(selections: list[dict]) -> str:
     """POSTs a list of selection dicts to /orders/share and returns the booking code."""
