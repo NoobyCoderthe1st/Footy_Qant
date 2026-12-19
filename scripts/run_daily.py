@@ -53,6 +53,132 @@ def _log(msg: str) -> None:
     print(f"[{ts}] {msg}", flush=True)
 
 
+from data.sharp_odds_client import SharpOddsClient
+from data.storage import record_closing_line
+from utils.team_registry import team_similarity
+
+
+def _log_sharp_closing_lines(
+    fixtures: list[Fixture],
+    now_utc: datetime,
+    closing_window_mins: int,
+    db_path: Optional[Path] = None,
+) -> tuple[int, list[str]]:
+    """
+    Fetches Pinnacle 1X2 sharp odds once per unique league in the closing window
+    and logs Home/Draw/Away fair probabilities into closing_lines.
+    """
+    client = SharpOddsClient()
+    if not client.enabled:
+        return 0, []
+
+    # Only query leagues that have at least one fixture inside the closing window
+    target_leagues: list[str] = []
+    window_fxs: list[Fixture] = []
+    for fx in fixtures:
+        mins_to_ko = (_to_utc(fx.kickoff) - now_utc).total_seconds() / 60.0
+        if -5.0 <= mins_to_ko <= closing_window_mins:
+            window_fxs.append(fx)
+            if fx.league not in target_leagues:
+                target_leagues.append(fx.league)
+
+    if not window_fxs:
+        return 0, []
+
+    saved = 0
+    errors: list[str] = []
+    sharp_by_league: dict[str, list[dict[str, Any]]] = {}
+    for lg in target_leagues:
+        try:
+            sharp_by_league[lg] = client.fetch_league_1x2_sharp(lg)
+        except Exception as exc:
+            errors.append(f"sharp {lg}: {exc}")
+
+    for fx in window_fxs:
+        events = sharp_by_league.get(fx.league) or []
+        best: Optional[dict[str, Any]] = None
+        best_score = 0.0
+        for ev in events:
+            h_sim = team_similarity(fx.home.name, ev["home"])
+            a_sim = team_similarity(fx.away.name, ev["away"])
+            if h_sim >= 0.65 and a_sim >= 0.65:
+                avg = (h_sim + a_sim) / 2.0
+                if avg > best_score:
+                    best_score, best = avg, ev
+        if best is None:
+            continue
+
+        ko_iso = _to_utc(fx.kickoff).isoformat()
+        for outcome, odd_key, prob_key in (
+            ("Home", "home_odds", "fair_home"),
+            ("Draw", "draw_odds", "fair_draw"),
+            ("Away", "away_odds", "fair_away"),
+        ):
+            ok = record_closing_line(
+                home=fx.home.name,
+                away=fx.away.name,
+                market="1X2",
+                outcome=outcome,
+                closing_odds=best[odd_key],
+                closing_fair_prob=best[prob_key],
+                kickoff=ko_iso,
+                mkt_method="power",
+                home_win_odds=best["home_odds"],
+                draw_odds=best["draw_odds"],
+                away_win_odds=best["away_odds"],
+                captured_at=now_utc.isoformat(),
+                source="pinnacle_sharp",
+                db_path=db_path,
+            )
+            if ok:
+                saved += 1
+
+        # Derived Double Chance from de-vigged 1X2
+        for dc_outcome, dc_prob in (
+            ("Home or Draw", best["fair_home"] + best["fair_draw"]),
+            ("Draw or Away", best["fair_draw"] + best["fair_away"]),
+            ("Home or Away", best["fair_home"] + best["fair_away"]),
+        ):
+            if dc_prob > 0 and record_closing_line(
+                home=fx.home.name,
+                away=fx.away.name,
+                market="Double Chance",
+                outcome=dc_outcome,
+                closing_odds=round(1.0 / dc_prob, 3),
+                closing_fair_prob=round(dc_prob, 4),
+                kickoff=ko_iso,
+                mkt_method="power_derived_from_1x2",
+                home_win_odds=best["home_odds"],
+                draw_odds=best["draw_odds"],
+                away_win_odds=best["away_odds"],
+                captured_at=now_utc.isoformat(),
+                source="pinnacle_sharp",
+                db_path=db_path,
+            ):
+                saved += 1
+
+        # Pinnacle Over/Under totals
+        for pt_str, t_data in (best.get("totals") or {}).items():
+            if record_closing_line(
+                home=fx.home.name,
+                away=fx.away.name,
+                market="Over/Under",
+                outcome=f"Over {pt_str}",
+                specifier=f"total={pt_str}",
+                closing_odds=t_data["over_odds"],
+                closing_fair_prob=t_data["fair_over"],
+                kickoff=ko_iso,
+                mkt_method="power",
+                opposite_odds=t_data["under_odds"],
+                captured_at=now_utc.isoformat(),
+                source="pinnacle_sharp",
+                db_path=db_path,
+            ):
+                saved += 1
+
+    return saved, errors
+
+
 def run_daily_cycle(
     date_str: str,
     max_fixtures: int = 20,
@@ -94,6 +220,7 @@ def run_daily_cycle(
         "clv_updated": 0,
         "settled": 0,
         "history_synced": 0,
+        "sharp_clv_logged": 0,
         "warnings": [],
     }
 
@@ -253,6 +380,18 @@ def run_daily_cycle(
             )
         else:
             _log("No candidate selections cleared the Dixon-Coles threshold in this run.")
+
+        if not injected_clients and fixtures:
+            sharp_n, sharp_errs = _log_sharp_closing_lines(
+                fixtures=fixtures,
+                now_utc=ref_now,
+                closing_window_mins=closing_window_mins,
+                db_path=db_path,
+            )
+            summary["sharp_clv_logged"] = sharp_n
+            summary["warnings"].extend(sharp_errs[:5])
+            if sharp_n:
+                _log(f"Sharp closing lines: logged {sharp_n} Pinnacle 1X2 row(s).")
 
     # 5. Optional closing-line refresh for pending booked slips
     if do_refresh_clv:
