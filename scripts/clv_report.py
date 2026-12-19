@@ -2,6 +2,7 @@ import argparse
 import sqlite3
 import statistics
 import sys
+from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 from typing import Any, Optional
@@ -13,17 +14,32 @@ if str(PROJECT_ROOT) not in sys.path:
 from data.storage import get_db_path, init_db
 
 
+def _market_bucket(market: str) -> str:
+    m = market.strip().lower()
+    if m in ("1x2", "1x2 - 2up"):
+        return "1X2 / 2UP"
+    if m == "double chance":
+        return "Double Chance"
+    if m == "over/under":
+        return "Over/Under"
+    return market.strip()
+
+
 def _load_clv_pairs(
     db_path: Optional[Path] = None,
     market_filter: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """
     Joins execution closing lines (football_com_live) with sharp benchmark lines
-    (pinnacle_sharp) on (match_key, market, outcome, specifier), and left-joins
+    (pinnacle_sharp) on normalized market, outcome, and specifier, and left-joins
     settlements for realized outcome context.
     """
     target = init_db(db_path, auto_migrate=(db_path is None))
-    where_clause = "AND LOWER(fb.market) = LOWER(?)" if market_filter else ""
+    where_clause = (
+        "AND LOWER(CASE WHEN UPPER(TRIM(fb.market)) = '1X2 - 2UP' THEN '1X2' ELSE fb.market END) = LOWER(?)"
+        if market_filter
+        else ""
+    )
     params: tuple[Any, ...] = (market_filter,) if market_filter else ()
 
     query = f"""
@@ -35,17 +51,22 @@ def _load_clv_pairs(
             fb.market,
             fb.outcome,
             fb.specifier,
-            fb.closing_odds      AS fb_odds,
-            fb.closing_fair_prob AS fb_fair_prob,
-            pin.closing_odds     AS pin_odds,
+            fb.closing_odds       AS fb_odds,
+            fb.closing_fair_prob  AS fb_fair_prob,
+            pin.closing_odds      AS pin_odds,
             pin.closing_fair_prob AS pin_fair_prob,
-            fb.captured_at       AS fb_captured_at,
-            pin.captured_at      AS pin_captured_at,
+            fb.captured_at        AS fb_captured_at,
+            pin.captured_at       AS pin_captured_at,
             s.final_score
         FROM closing_lines fb
         INNER JOIN closing_lines pin
             ON  fb.match_key = pin.match_key
-            AND fb.market    = pin.market
+            AND (
+                CASE
+                    WHEN UPPER(TRIM(fb.market)) = '1X2 - 2UP' THEN '1X2'
+                    ELSE fb.market
+                END
+            ) = pin.market
             AND fb.outcome   = pin.outcome
             AND fb.specifier = pin.specifier
         LEFT JOIN settlements s
@@ -74,6 +95,7 @@ def _load_clv_pairs(
                 "kickoff": (r["kickoff"] or "")[:16].replace("T", " "),
                 "match": f"{r['home']} vs {r['away']}",
                 "market": r["market"],
+                "market_bucket": _market_bucket(r["market"]),
                 "outcome": r["outcome"],
                 "specifier": r["specifier"] or "",
                 "fb_odds": fb_odds,
@@ -96,6 +118,33 @@ def _count_by_source(db_path: Optional[Path] = None) -> dict[str, int]:
     return {str(src): int(cnt) for src, cnt in rows}
 
 
+def _print_market_summary(pairs: list[dict[str, Any]]) -> None:
+    grouped: dict[str, list[float]] = defaultdict(list)
+    for row in pairs:
+        grouped[row["market_bucket"]].append(row["true_clv"])
+
+    preferred_order = ["1X2 / 2UP", "Double Chance", "Over/Under"]
+    ordered_keys = [k for k in preferred_order if k in grouped] + sorted(
+        k for k in grouped if k not in preferred_order
+    )
+
+    print("\n--- Breakdown by Market ---")
+    header = f"{'Market':<16}  {'Count':>5}  {'Avg CLV':>8}  {'Median':>8}  {'Beat Pinnacle':>15}"
+    print(header)
+    print("-" * len(header))
+
+    for key in ordered_keys:
+        clvs = grouped[key]
+        avg = statistics.fmean(clvs)
+        med = statistics.median(clvs)
+        beats = sum(1 for c in clvs if c > 0)
+        rate = beats / len(clvs)
+        print(
+            f"{key:<16}  {len(clvs):>5}  {avg:>+7.2%}  {med:>+7.2%}  "
+            f"{beats:>4}/{len(clvs):<3} ({rate:>5.1%})"
+        )
+
+
 def print_clv_report(
     db_path: Optional[Path] = None,
     market_filter: Optional[str] = None,
@@ -112,13 +161,13 @@ def print_clv_report(
     if not pairs:
         print("No overlapping (football_com_live x pinnacle_sharp) rows found yet.")
         print(
-            "Note: SharpOddsClient currently logs 1X2 (Home/Draw/Away). "
-            "Ensure Football.com 1X2 closing lines exist for the same matches."
+            "Ensure SharpOddsClient is logging 1X2/totals/derived Double Chance "
+            "during your pre-kickoff closing window."
         )
         return
 
     header = (
-        f"{'Kickoff (UTC)':<16}  {'Match':<34}  {'Mkt/Out':<14}  "
+        f"{'Kickoff (UTC)':<16}  {'Match':<34}  {'Mkt/Out':<18}  "
         f"{'FB':>5}  {'PinFair':>7}  {'CLV':>7}  {'Score':>6}"
     )
     print(header)
@@ -128,7 +177,7 @@ def print_clv_report(
         mkt_out = f"{row['market']}:{row['outcome']}"
         pin_fair_str = f"{row['pin_fair_odds']:.2f}" if row["pin_fair_odds"] else "-"
         print(
-            f"{row['kickoff']:<16}  {row['match'][:34]:<34}  {mkt_out[:14]:<14}  "
+            f"{row['kickoff']:<16}  {row['match'][:34]:<34}  {mkt_out[:18]:<18}  "
             f"{row['fb_odds']:>5.2f}  {pin_fair_str:>7}  {row['true_clv']:>+6.1%}  "
             f"{row['final_score']:>6}"
         )
@@ -141,11 +190,13 @@ def print_clv_report(
 
     print("-" * len(header))
     print(
-        f"Sample: {len(pairs)} matched line(s) | "
+        f"Overall: {len(pairs)} matched line(s) | "
         f"Avg True CLV: {avg_clv:+.2%} | "
         f"Median: {med_clv:+.2%} | "
         f"Beat Pinnacle: {beat_count}/{len(clvs)} ({beat_rate:.1%})"
     )
+
+    _print_market_summary(pairs)
 
 
 def main() -> None:
@@ -153,7 +204,7 @@ def main() -> None:
         description="Compare Football.com closing lines against Pinnacle sharp fair probabilities."
     )
     parser.add_argument("--db", type=Path, default=None, help="Optional SQLite DB path override")
-    parser.add_argument("--market", default=None, help="Filter by market name (e.g. '1X2')")
+    parser.add_argument("--market", default=None, help="Filter by market name (e.g. '1X2', 'Over/Under')")
     parser.add_argument("--limit", type=int, default=50, help="Max rows to print")
     args = parser.parse_args()
 
