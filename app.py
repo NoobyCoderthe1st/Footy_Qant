@@ -56,6 +56,38 @@ from engine.post_mortem import (
     score_slip,
     settle_pending_snapshots,
 )
+@st.cache_data(ttl=900, show_spinner=False)
+def _load_daily_fixture_labels(date_str: str) -> list[str]:
+    """Fetches and deduplicates fixture labels for live typeahead search."""
+    labels: list[str] = []
+    seen: set[tuple[str, str]] = set()
+
+    # 1. football-data.org
+    try:
+        fetcher = FootballDataFetcher()
+        for raw in fetcher.fetch_raw_fixtures(date_str):
+            h = (raw.get("homeTeam") or {}).get("shortName") or (raw.get("homeTeam") or {}).get("name") or ""
+            a = (raw.get("awayTeam") or {}).get("shortName") or (raw.get("awayTeam") or {}).get("name") or ""
+            comp = (raw.get("competition") or {}).get("name") or "Major League"
+            if h and a:
+                pair = canonical_pair_key(h, a)
+                if pair not in seen:
+                    seen.add(pair)
+                    labels.append(f"{h} vs {a} — {comp}")
+    except Exception:
+        pass
+
+    # 2. ESPN Soccer API
+    try:
+        for fx in ESPNFixtureClient().fetch_daily_fixtures(date_str, max_fixtures=120):
+            pair = canonical_pair_key(fx.home.name, fx.away.name)
+            if pair not in seen:
+                seen.add(pair)
+                labels.append(f"{fx.home.name} vs {fx.away.name} — {fx.league}")
+    except Exception:
+        pass
+
+    return sorted(labels)
 
 
 
@@ -1419,11 +1451,16 @@ with tab_analyze:
         "Most Likely Outcome from Best EV Play."
     )
     ma1, ma2, ma3 = st.columns([2.2, 1.0, 1.0])
-    ma_query = ma1.text_input(
-        "Fixture",
-        placeholder="e.g. Lecce vs Inter  or  Arsenal v Man Utd",
-        key="ma_query",
+    ma_date = ma2.date_input("Match Date", value=date.today(), key="ma_date")
+    fixture_options = _load_daily_fixture_labels(ma_date.isoformat())
+    ma_pick = ma1.selectbox(
+        "Fixture (type to search)",
+        options=fixture_options,
+        index=None,
+        placeholder="Type e.g. Sevilla, Roma, Arsenal...",
+        key="ma_query_select",
     )
+    ma_query = ma_pick.split(" — ", 1)[0] if ma_pick else ""
     ma_date = ma2.date_input("Match Date", value=date.today(), key="ma_date")
     ma_weight = ma3.slider(
         "Model Weight (w)",
