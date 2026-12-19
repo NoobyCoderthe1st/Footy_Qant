@@ -211,7 +211,7 @@ def init_db(db_path: Optional[Path] = None, auto_migrate: bool = True) -> Path:
                     opposite_odds REAL,
                     captured_at TEXT NOT NULL,
                     source TEXT NOT NULL,
-                    UNIQUE(match_key, market, outcome, specifier)
+                    UNIQUE(match_key, market, outcome, specifier, source)
                 );
 
                 CREATE TABLE IF NOT EXISTS settlements (
@@ -240,6 +240,54 @@ def init_db(db_path: Optional[Path] = None, auto_migrate: bool = True) -> Path:
                     );
                 """
             )
+            
+            cl_row = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='closing_lines'"
+            ).fetchone()
+            cl_sql = (cl_row["sql"] or "") if cl_row else ""
+            if "UNIQUE(match_key, market, outcome, specifier, source)" not in cl_sql:
+                conn.executescript(
+                    """
+                    CREATE TABLE closing_lines_new (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        match_key TEXT NOT NULL,
+                        event_id TEXT,
+                        kickoff TEXT,
+                        home TEXT NOT NULL,
+                        away TEXT NOT NULL,
+                        market TEXT NOT NULL,
+                        outcome TEXT NOT NULL,
+                        specifier TEXT NOT NULL DEFAULT '',
+                        closing_odds REAL,
+                        closing_fair_prob REAL,
+                        mkt_method TEXT,
+                        home_win_odds REAL,
+                        draw_odds REAL,
+                        away_win_odds REAL,
+                        opposite_odds REAL,
+                        captured_at TEXT NOT NULL,
+                        source TEXT NOT NULL,
+                        UNIQUE(match_key, market, outcome, specifier, source)
+                    );
+
+                    INSERT OR IGNORE INTO closing_lines_new (
+                        id, match_key, event_id, kickoff, home, away, market, outcome, specifier,
+                        closing_odds, closing_fair_prob, mkt_method,
+                        home_win_odds, draw_odds, away_win_odds, opposite_odds,
+                        captured_at, source
+                    )
+                    SELECT
+                        id, match_key, event_id, kickoff, home, away, market, outcome, specifier,
+                        closing_odds, closing_fair_prob, mkt_method,
+                        home_win_odds, draw_odds, away_win_odds, opposite_odds,
+                        captured_at, source
+                    FROM closing_lines;
+
+                    DROP TABLE closing_lines;
+                    ALTER TABLE closing_lines_new RENAME TO closing_lines;
+                    """
+                )
+
             conn.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', '1')"
             )
@@ -573,12 +621,22 @@ def record_closing_line(
     ko_dt = _parse_utc(kickoff)
 
     with closing(_connect(target)) as conn:
+        manual_row = conn.execute(
+            """
+            SELECT 1 FROM closing_lines
+            WHERE match_key = ? AND market = ? AND outcome = ? AND specifier = ? AND source = 'manual'
+            """,
+            (m_key, market, outcome, spec_key),
+        ).fetchone()
+        if manual_row is not None and source != "manual" and not force:
+            return False
+
         existing = conn.execute(
             """
             SELECT source, captured_at FROM closing_lines
-            WHERE match_key = ? AND market = ? AND outcome = ? AND specifier = ?
+            WHERE match_key = ? AND market = ? AND outcome = ? AND specifier = ? AND source = ?
             """,
-            (m_key, market, outcome, spec_key),
+            (m_key, market, outcome, spec_key, source),
         ).fetchone()
 
         if existing is not None and not force:
@@ -597,7 +655,7 @@ def record_closing_line(
                     home_win_odds, draw_odds, away_win_odds, opposite_odds,
                     captured_at, source
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(match_key, market, outcome, specifier) DO UPDATE SET
+                ON CONFLICT(match_key, market, outcome, specifier, source) DO UPDATE SET
                     event_id = COALESCE(excluded.event_id, closing_lines.event_id),
                     kickoff = COALESCE(excluded.kickoff, closing_lines.kickoff),
                     closing_odds = excluded.closing_odds,
@@ -640,19 +698,31 @@ def get_closing_line(
     outcome: str,
     kickoff: Optional[str] = None,
     specifier: Optional[str] = None,
+    source: Optional[str] = None,
     db_path: Optional[Path] = None,
 ) -> Optional[dict[str, Any]]:
     target = init_db(db_path, auto_migrate=(db_path is None))
     m_key = build_match_key(home, away, kickoff)
     spec_key = _norm_spec(specifier)
     with closing(_connect(target)) as conn:
-        row = conn.execute(
-            """
-            SELECT * FROM closing_lines
-            WHERE match_key = ? AND market = ? AND outcome = ? AND specifier = ?
-            """,
-            (m_key, market, outcome, spec_key),
-        ).fetchone()
+        if source:
+            row = conn.execute(
+                """
+                SELECT * FROM closing_lines
+                WHERE match_key = ? AND market = ? AND outcome = ? AND specifier = ? AND source = ?
+                """,
+                (m_key, market, outcome, spec_key, source),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT * FROM closing_lines
+                WHERE match_key = ? AND market = ? AND outcome = ? AND specifier = ?
+                ORDER BY captured_at DESC
+                LIMIT 1
+                """,
+                (m_key, market, outcome, spec_key),
+            ).fetchone()
     return dict(row) if row else None
 
 
