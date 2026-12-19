@@ -133,6 +133,26 @@ def _log_sharp_closing_lines(
             if ok:
                 saved += 1
 
+        # Pinnacle Over/Under totals (e.g. Over 1.5, Over 2.5)
+        for pt_str, t_data in (best.get("totals") or {}).items():
+            ok = record_closing_line(
+                home=fx.home.name,
+                away=fx.away.name,
+                market="Over/Under",
+                outcome=f"Over {pt_str}",
+                specifier=f"total={pt_str}",
+                closing_odds=t_data["over_odds"],
+                closing_fair_prob=t_data["fair_over"],
+                kickoff=ko_iso,
+                mkt_method="power",
+                opposite_odds=t_data["under_odds"],
+                captured_at=now_utc.isoformat(),
+                source="pinnacle_sharp",
+                db_path=db_path,
+            )
+            if ok:
+                saved += 1
+
         # Derived Double Chance from de-vigged 1X2
         for dc_outcome, dc_prob in (
             ("Home or Draw", best["fair_home"] + best["fair_draw"]),
