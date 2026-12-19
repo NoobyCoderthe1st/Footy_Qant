@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
+from engine.weekend_scanner import is_duplicate_fixture, scan_weekend_slate
 from booker.client import create_booking_code, fetch_match_quotes
 from engine.match_analyzer import analyze_any_match, parse_match_query
 from engine.mega_slip_builder import build_mega_slip
@@ -60,29 +61,26 @@ from engine.post_mortem import (
 def _load_daily_fixture_labels(date_str: str) -> list[str]:
     """Fetches and deduplicates fixture labels for live typeahead search."""
     labels: list[str] = []
-    seen: set[tuple[str, str]] = set()
+    seen_pairs: list[tuple[str, str]] = []
 
-    # 1. football-data.org
+    # 1. football-data.org (preferred naming)
     try:
         fetcher = FootballDataFetcher()
         for raw in fetcher.fetch_raw_fixtures(date_str):
             h = (raw.get("homeTeam") or {}).get("shortName") or (raw.get("homeTeam") or {}).get("name") or ""
             a = (raw.get("awayTeam") or {}).get("shortName") or (raw.get("awayTeam") or {}).get("name") or ""
             comp = (raw.get("competition") or {}).get("name") or "Major League"
-            if h and a:
-                pair = canonical_pair_key(h, a)
-                if pair not in seen:
-                    seen.add(pair)
-                    labels.append(f"{h} vs {a} — {comp}")
+            if h and a and not is_duplicate_fixture(h, a, seen_pairs):
+                seen_pairs.append((h, a))
+                labels.append(f"{h} vs {a} — {comp}")
     except Exception:
         pass
 
     # 2. ESPN Soccer API
     try:
         for fx in ESPNFixtureClient().fetch_daily_fixtures(date_str, max_fixtures=120):
-            pair = canonical_pair_key(fx.home.name, fx.away.name)
-            if pair not in seen:
-                seen.add(pair)
+            if not is_duplicate_fixture(fx.home.name, fx.away.name, seen_pairs):
+                seen_pairs.append((fx.home.name, fx.away.name))
                 labels.append(f"{fx.home.name} vs {fx.away.name} — {fx.league}")
     except Exception:
         pass
@@ -1461,7 +1459,6 @@ with tab_analyze:
         key="ma_query_select",
     )
     ma_query = ma_pick.split(" — ", 1)[0] if ma_pick else ""
-    ma_date = ma2.date_input("Match Date", value=date.today(), key="ma_date")
     ma_weight = ma3.slider(
         "Model Weight (w)",
         0.0,

@@ -130,6 +130,25 @@ DEFAULT_TEAM_ALIASES: dict[str, str] = {
 _USER_ALIASES_CACHE: Optional[dict[str, str]] = None
 
 
+def is_duplicate_fixture(
+    home: str,
+    away: str,
+    seen_pairs: list[tuple[str, str]],
+    min_sim: float = 0.55,
+    avg_sim_floor: float = 0.65,
+) -> bool:
+    """Returns True if (home, away) matches an already-seen fixture by alias key or fuzzy similarity."""
+    pair = canonical_pair_key(home, away)
+    if pair in seen_pairs:
+        return True
+    for s_home, s_away in seen_pairs:
+        h_sim = team_similarity(home, s_home)
+        a_sim = team_similarity(away, s_away)
+        if h_sim >= min_sim and a_sim >= min_sim and (h_sim + a_sim) / 2.0 >= avg_sim_floor:
+            return True
+    return False
+
+    
 def _load_aliases() -> dict[str, str]:
     global _USER_ALIASES_CACHE
     if _USER_ALIASES_CACHE is not None:
