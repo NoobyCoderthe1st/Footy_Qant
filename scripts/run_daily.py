@@ -93,6 +93,7 @@ def run_daily_cycle(
         "snapshots_saved": 0,
         "clv_updated": 0,
         "settled": 0,
+        "history_synced": 0,
         "warnings": [],
     }
 
@@ -275,7 +276,23 @@ def run_daily_cycle(
             now_utc=ref_now,
         )
         summary["settled"] = settle_res["settled"]
+        
+        if not injected_clients:
+            try:
+                from engine.ratings_engine import clear_ratings_cache
+                from scripts.sync_history import sync_recent_results
+
+                synced = sync_recent_results(days_back=10)
+                if synced > 0:
+                    clear_ratings_cache()
+                summary["history_synced"] = synced
+                _log(f"History sync: upserted {synced} finished match(es) into historical_results.")
+            except Exception as exc:
+                summary["warnings"].append(f"history_sync: {exc}")
+                _log(f"History sync skipped: {exc}")
+
         summary["warnings"].extend(settle_res.get("errors", [])[:5])
+        
         _log(
             f"Auto-settle: settled={settle_res['settled']}/{settle_res['candidates']} "
             f"| sources={settle_res['by_source'] or 'none'} "
