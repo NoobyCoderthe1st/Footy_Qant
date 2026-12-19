@@ -398,7 +398,7 @@ def _compute_uncertainty(
     return round(min(1.0, max(0.0, score)), 2), reasons
 
 
-def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
+def _estimate_lambdas(fixture: Fixture, xg_weight: float = 0.75) -> tuple[float, float]:
     """Combines venue-split rates, L5 goal volume, form momentum, availability, and context."""
     h = fixture.home
     a = fixture.away
@@ -417,21 +417,24 @@ def _estimate_lambdas(fixture: Fixture) -> tuple[float, float]:
     base_home = fixture.league_avg_home_goals or LEAGUE_AVG_HOME_GOALS
     base_away = fixture.league_avg_away_goals or LEAGUE_AVG_AWAY_GOALS
 
-    # Optional FotMob team-level xG/xGA blend (50% goals rate, 50% xG rate when present)
+    # Optional FotMob team-level xG/xGA blend (default: 75% xG, 25% goals when present)
+    w_xg = min(max(float(xg_weight), 0.0), 1.0)
+    w_g = 1.0 - w_xg
+
     h_xg_f = getattr(h, "xg_for_pg", None)
     h_xg_a = getattr(h, "xg_against_pg", None)
     a_xg_f = getattr(a, "xg_for_pg", None)
     a_xg_a = getattr(a, "xg_against_pg", None)
 
     if isinstance(h_xg_f, (int, float)) and h_xg_f > 0:
-        h_att_blend = 0.50 * h_att_blend + 0.50 * float(h_xg_f)
+        h_att_blend = w_g * h_att_blend + w_xg * float(h_xg_f)
     if isinstance(h_xg_a, (int, float)) and h_xg_a > 0:
-        h_def = 0.50 * h_def + 0.50 * float(h_xg_a)
+        h_def = w_g * h_def + w_xg * float(h_xg_a)
     if isinstance(a_xg_f, (int, float)) and a_xg_f > 0:
-        a_att_blend = 0.50 * a_att_blend + 0.50 * float(a_xg_f)
+        a_att_blend = w_g * a_att_blend + w_xg * float(a_xg_f)
     if isinstance(a_xg_a, (int, float)) and a_xg_a > 0:
-        a_def = 0.50 * a_def + 0.50 * float(a_xg_a)
-        
+        a_def = w_g * a_def + w_xg * float(a_xg_a)
+
     raw_lam_h = (h_att_blend / base_home) * (a_def / base_home) * base_home
     raw_lam_a = (a_att_blend / base_away) * (h_def / base_away) * base_away
 
