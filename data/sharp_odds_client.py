@@ -2,43 +2,82 @@ import os
 from typing import Any, Optional
 
 import requests
-from dotenv import load_dotenv
 
-from engine.match_analyzer import power_devig
-
-# Map your internal league names to The Odds API sport keys
-ODDS_API_SPORT_KEYS: dict[str, str] = {
-    "premier league": "soccer_epl",
-    "championship": "soccer_efl_champ",
-    "la liga": "soccer_spain_la_liga",
-    "primera division": "soccer_spain_la_liga",
-    "bundesliga": "soccer_germany_bundesliga",
-    "serie a": "soccer_italy_serie_a",
-    "ligue 1": "soccer_france_ligue_one",
-    "eredivisie": "soccer_netherlands_eredivisie",
-    "primeira liga": "soccer_portugal_primeira_liga",
-    "uefa champions league": "soccer_uefa_champs_league",
+LEAGUE_TO_ODDS_API_KEY: dict[str, str] = {
+    "Premier League": "soccer_epl",
+    "EPL": "soccer_epl",
+    "La Liga": "soccer_spain_la_liga",
+    "LaLiga": "soccer_spain_la_liga",
+    "Serie A": "soccer_italy_serie_a",
+    "Bundesliga": "soccer_germany_bundesliga",
+    "Ligue 1": "soccer_france_ligue_one",
+    "Eredivisie": "soccer_netherlands_eredivisie",
+    "Primeira Liga": "soccer_portugal_primeira_liga",
+    "Championship": "soccer_efl_champ",
+    "Champions League": "soccer_uefa_champs_league",
+    "UEFA Champions League": "soccer_uefa_champs_league",
+    "Europa League": "soccer_uefa_europa_league",
+    "UEFA Europa League": "soccer_uefa_europa_league",
+    "Scottish Premiership": "soccer_spl",
+    "Super Lig": "soccer_turkey_super_league",
+    "Süper Lig": "soccer_turkey_super_league",
+    "Super League": "soccer_greece_super_league",
 }
 
 
-class SharpOddsClient:
-    """Fetches Pinnacle sharp odds via The Odds API for true CLV benchmarking."""
+def power_devig(odds: list[float], tol: float = 1e-8, max_iter: int = 80) -> list[float]:
+    """
+    Removes bookmaker overround using the power method:
+    finds k > 0 such that sum((1 / odd_i) ** k) = 1.
+    """
+    if not odds or any(o <= 1.0 for o in odds):
+        return []
 
+    raw = [1.0 / o for o in odds]
+    overround = sum(raw)
+    if overround <= 0:
+        return []
+    if abs(overround - 1.0) < 1e-9:
+        return raw
+
+    # Bisection on k: if overround > 1, we need k > 1 to shrink implied probs
+    lo, hi = (1.0, 4.0) if overround > 1.0 else (0.25, 1.0)
+    k = 1.0
+    for _ in range(max_iter):
+        k = (lo + hi) / 2.0
+        s = sum(p**k for p in raw)
+        if abs(s - 1.0) < tol:
+            break
+        if s > 1.0:
+            lo = k
+        else:
+            hi = k
+
+    probs = [p**k for p in raw]
+    total = sum(probs)
+    return [p / total for p in probs]
+
+
+class SharpOddsClient:
     BASE_URL = "https://api.the-odds-api.com/v4/sports"
 
-    def __init__(self, api_key: Optional[str] = None) -> None:
-        load_dotenv(override=True)
-        self.api_key = api_key or os.getenv("ODDS_API_KEY", "").strip()
-        self.enabled = bool(self.api_key)
+    def __init__(self, api_key: Optional[str] = None, timeout: int = 12) -> None:
+        self.api_key = (api_key if api_key is not None else os.getenv("ODDS_API_KEY", "")).strip()
+        self.timeout = timeout
 
-    def fetch_league_1x2_sharp(self, league_name: str) -> list[dict[str, Any]]:
+    @property
+    def enabled(self) -> bool:
+        return bool(self.api_key)
+
+    def fetch_league_1x2_sharp(self, league: str) -> list[dict[str, Any]]:
         """
-        Returns de-vigged Pinnacle 1X2 probabilities for all upcoming matches in `league_name`.
-        Costs 1 API credit per league call.
+        Fetches Pinnacle 1X2 (h2h) and Over/Under (totals) odds for a league in one call.
+        Returns a list of dicts containing power-devigged fair probabilities.
         """
         if not self.enabled:
             return []
-        sport_key = ODDS_API_SPORT_KEYS.get(league_name.strip().lower())
+
+        sport_key = LEAGUE_TO_ODDS_API_KEY.get(league)
         if not sport_key:
             return []
 
@@ -52,7 +91,7 @@ class SharpOddsClient:
                     "bookmakers": "pinnacle",
                     "oddsFormat": "decimal",
                 },
-                timeout=12,
+                timeout=self.timeout,
             )
         except requests.RequestException:
             return []
@@ -60,54 +99,88 @@ class SharpOddsClient:
         if resp.status_code != 200:
             return []
 
+        try:
+            events = resp.json()
+        except ValueError:
+            return []
+
         results: list[dict[str, Any]] = []
-        for event in resp.json():
-            home = event.get("home_team", "")
-            away = event.get("away_team", "")
-            kickoff = event.get("commence_time", "")
-            bookmakers = event.get("bookmakers") or []
-            if not bookmakers:
+        for ev in events:
+            home = ev.get("home_team")
+            away = ev.get("away_team")
+            kickoff = ev.get("commence_time")
+            if not home or not away:
                 continue
 
-            markets = bookmakers[0].get("markets") or []
-            h2h = next((m for m in markets if m.get("key") == "h2h"), None)
-            if not h2h:
+            bookmakers = ev.get("bookmakers") or []
+            pinnacle = next((b for b in bookmakers if b.get("key") == "pinnacle"), None)
+            if not pinnacle:
                 continue
-            
-            outcomes = {o["name"]: float(o["price"]) for o in h2h.get("outcomes", [])}
-            if home in outcomes and away in outcomes and "Draw" in outcomes:
-                o_h, o_d, o_a = outcomes[home], outcomes["Draw"], outcomes[away]
-                p_h, p_d, p_a = power_devig([o_h, o_d, o_a])
-                results.append(
-                    {
-                        "home": home,
-                        "away": away,
-                        "kickoff": kickoff,
-                        "home_odds": o_h,
-                        "draw_odds": o_d,
-                        "away_odds": o_a,
-                        "fair_home": round(p_h, 4),
-                        "fair_draw": round(p_d, 4),
-                        "fair_away": round(p_a, 4),
-                    }
-                )
 
+            markets = pinnacle.get("markets") or []
+            h2h_mkt = next((m for m in markets if m.get("key") == "h2h"), None)
+            if not h2h_mkt:
+                continue
+
+            price_map: dict[str, float] = {}
+            for o in h2h_mkt.get("outcomes") or []:
+                name = o.get("name")
+                price = o.get("price")
+                if name and price is not None:
+                    price_map[name] = float(price)
+
+            h_odd = price_map.get(home)
+            d_odd = price_map.get("Draw")
+            a_odd = price_map.get(away)
+            if not (h_odd and d_odd and a_odd):
+                continue
+
+            devig_1x2 = power_devig([h_odd, d_odd, a_odd])
+            if len(devig_1x2) != 3:
+                continue
+            fair_h, fair_d, fair_a = devig_1x2
+
+            # Parse and power-devig Over/Under totals (e.g. 1.5, 2.5, 3.5)
             totals_fair: dict[str, dict[str, float]] = {}
             totals_mkt = next((m for m in markets if m.get("key") == "totals"), None)
             if totals_mkt:
                 by_point: dict[float, dict[str, float]] = {}
-                for o in totals_mkt.get("outcomes", []):
+                for o in totals_mkt.get("outcomes") or []:
                     pt = o.get("point")
                     name = o.get("name")
-                    if pt is not None and name in ("Over", "Under"):
-                        by_point.setdefault(float(pt), {})[name] = float(o["price"])
-                for pt, sides in by_point.items():
-                    if "Over" in sides and "Under" in sides:
-                        p_over, p_under = power_devig([sides["Over"], sides["Under"]])
-                        totals_fair[f"{pt:g}"] = {
-                            "over_odds": sides["Over"],
-                            "under_odds": sides["Under"],
-                            "fair_over": round(p_over, 4),
-                            "fair_under": round(p_under, 4),
-                        }
+                    price = o.get("price")
+                    if pt is not None and name in ("Over", "Under") and price is not None:
+                        by_point.setdefault(float(pt), {})[name] = float(price)
+
+                for pt, sides in sorted(by_point.items()):
+                    over_odd = sides.get("Over")
+                    under_odd = sides.get("Under")
+                    if not (over_odd and under_odd):
+                        continue
+                    devig_ou = power_devig([over_odd, under_odd])
+                    if len(devig_ou) != 2:
+                        continue
+                    pt_str = f"{pt:g}"
+                    totals_fair[pt_str] = {
+                        "over_odds": over_odd,
+                        "under_odds": under_odd,
+                        "fair_over": round(devig_ou[0], 4),
+                        "fair_under": round(devig_ou[1], 4),
+                    }
+
+            results.append(
+                {
+                    "home": home,
+                    "away": away,
+                    "kickoff": kickoff,
+                    "home_odds": h_odd,
+                    "draw_odds": d_odd,
+                    "away_odds": a_odd,
+                    "fair_home": round(fair_h, 4),
+                    "fair_draw": round(fair_d, 4),
+                    "fair_away": round(fair_a, 4),
+                    "totals": totals_fair,
+                }
+            )
+
         return results
