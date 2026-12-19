@@ -11,7 +11,6 @@ from dotenv import load_dotenv
 from engine.pipeline import enrich_fixture, is_duplicate_fixture
 from engine.weekend_scanner import scan_weekend_slate
 from data.fotmob_xg_client import FotMobXGClient
-from engine.weekend_scanner import is_duplicate_fixture, scan_weekend_slate
 from booker.client import create_booking_code, fetch_match_quotes
 from engine.match_analyzer import analyze_any_match, parse_match_query
 from engine.mega_slip_builder import build_mega_slip
