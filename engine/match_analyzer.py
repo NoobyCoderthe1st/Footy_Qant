@@ -549,9 +549,8 @@ def analyze_any_match(
             warnings.append(f"Availability enrichment failed: {exc}")
 
     try:
-        from data import fotmob_xg_client
-
-        fx = fotmob_xg_client.enrich_fixture_xg(fotmob_xg_client.FotMobXGClient(), fx)
+        from data.fotmob_xg_client import FotMobXGClient
+        fx = FotMobXGClient().enrich_fixture_xg(fx)
     except Exception as exc:
         warnings.append(f"xG enrichment failed: {exc}")
 
