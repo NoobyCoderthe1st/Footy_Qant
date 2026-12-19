@@ -225,6 +225,19 @@ def init_db(db_path: Optional[Path] = None, auto_migrate: bool = True) -> Path:
                     settled_at TEXT NOT NULL,
                     source TEXT
                 );
+
+                CREATE TABLE IF NOT EXISTS historical_results (
+                    match_key TEXT PRIMARY KEY,
+                    league TEXT NOT NULL,
+                    home TEXT NOT NULL,
+                    away TEXT NOT NULL,
+                    kickoff TEXT NOT NULL,
+                    home_goals INTEGER NOT NULL,
+                    away_goals INTEGER NOT NULL,
+                    home_xg REAL,
+                    away_xg REAL,
+                    source TEXT DEFAULT 'fd_v4'
+                    );
                 """
             )
             conn.execute(
@@ -686,6 +699,77 @@ def record_settlement(
                 ),
             )
     return True
+
+
+_HIST_SCHEMA = """
+CREATE TABLE IF NOT EXISTS historical_results (
+    match_key TEXT PRIMARY KEY,
+    league TEXT NOT NULL,
+    home TEXT NOT NULL,
+    away TEXT NOT NULL,
+    kickoff TEXT NOT NULL,
+    home_goals INTEGER NOT NULL,
+    away_goals INTEGER NOT NULL,
+    home_xg REAL,
+    away_xg REAL,
+    source TEXT DEFAULT 'fd_v4'
+)
+"""
+
+
+def upsert_historical_result(
+    league: str,
+    home: str,
+    away: str,
+    kickoff: str,
+    home_goals: int,
+    away_goals: int,
+    home_xg: Optional[float] = None,
+    away_xg: Optional[float] = None,
+    source: str = "fd_v4",
+    db_path: Optional[Path] = None,
+) -> None:
+    h_k, a_k = canonical_pair_key(home, away)
+    match_key = f"{h_k}__{a_k}__{kickoff[:10]}"
+    target = db_path or DEFAULT_DB_PATH
+    with _connect(target) as con:
+        con.execute(_HIST_SCHEMA)
+        con.execute(
+            """
+            INSERT INTO historical_results
+                (match_key, league, home, away, kickoff, home_goals, away_goals, home_xg, away_xg, source)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(match_key) DO UPDATE SET
+                home_goals = excluded.home_goals,
+                away_goals = excluded.away_goals,
+                home_xg = COALESCE(excluded.home_xg, historical_results.home_xg),
+                away_xg = COALESCE(excluded.away_xg, historical_results.away_xg),
+                league = excluded.league
+            """,
+            (match_key, league, home, away, kickoff, int(home_goals), int(away_goals), home_xg, away_xg, source),
+        )
+
+
+def load_historical_results(
+    league: Optional[str] = None,
+    limit: int = 2000,
+    db_path: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    target = db_path or DEFAULT_DB_PATH
+    with _connect(target) as con:
+        con.execute(_HIST_SCHEMA)
+        con.row_factory = sqlite3.Row
+        if league:
+            rows = con.execute(
+                "SELECT * FROM historical_results WHERE lower(league) = lower(?) ORDER BY kickoff DESC LIMIT ?",
+                (league, limit),
+            ).fetchall()
+        else:
+            rows = con.execute(
+                "SELECT * FROM historical_results ORDER BY kickoff DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+    return [dict(r) for r in rows]
 
 
 def get_storage_stats(db_path: Optional[Path] = None) -> dict[str, Any]:

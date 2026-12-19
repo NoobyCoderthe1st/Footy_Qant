@@ -435,16 +435,33 @@ def _estimate_lambdas(fixture: Fixture, xg_weight: float = 0.75) -> tuple[float,
     if isinstance(a_xg_a, (int, float)) and a_xg_a > 0:
         a_def = w_g * a_def + w_xg * float(a_xg_a)
 
-    raw_lam_h = (h_att_blend / base_home) * (a_def / base_home) * base_home
-    raw_lam_a = (a_att_blend / base_away) * (h_def / base_away) * base_away
+    from engine.ratings_engine import load_league_ratings
 
-    h_mom = _form_momentum_multiplier(h.last_5)
-    a_mom = _form_momentum_multiplier(a.last_5)
-    rank_edge = (a.rank - h.rank) / max(10, fixture.league_size)
+    mle_pair: Optional[tuple[float, float]] = None
+    try:
+        ratings = load_league_ratings(fixture.league)
+        if ratings is not None:
+            mle_pair = ratings.predict_lambdas(h.name, a.name)
+    except Exception:
+        mle_pair = None
+
     h_own_att, h_opp_att, a_own_att, a_opp_att, _ = _availability_adjustments(fixture)
 
-    lam_h = raw_lam_h * h_mom * (1.0 + 0.14 * rank_edge) * h_own_att * a_opp_att
-    lam_a = raw_lam_a * a_mom * (1.0 - 0.14 * rank_edge) * a_own_att * h_opp_att
+    if mle_pair is not None:
+        # Opponent-adjusted time-decayed Dixon-Coles MLE base rates
+        lam_h = mle_pair[0] * h_own_att * a_opp_att
+        lam_a = mle_pair[1] * a_own_att * h_opp_att
+    else:
+        # Fallback heuristic for leagues with < 30 finished matches or unrated teams
+        raw_lam_h = (h_att_blend / base_home) * (a_def / base_home) * base_home
+        raw_lam_a = (a_att_blend / base_away) * (h_def / base_away) * base_away
+
+        h_mom = _form_momentum_multiplier(h.last_5)
+        a_mom = _form_momentum_multiplier(a.last_5)
+        rank_edge = (a.rank - h.rank) / max(10, fixture.league_size)
+
+        lam_h = raw_lam_h * h_mom * (1.0 + 0.14 * rank_edge) * h_own_att * a_opp_att
+        lam_a = raw_lam_a * a_mom * (1.0 - 0.14 * rank_edge) * a_own_att * h_opp_att
 
     # Match-level tempo suppressors
     if ctx.mutual_draw_benefit:

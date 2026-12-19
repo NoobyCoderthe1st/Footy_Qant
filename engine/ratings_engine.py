@@ -175,3 +175,70 @@ def fit_dixon_coles_league(
         n_matches=len(parsed),
     )
 
+_RATINGS_CACHE: dict[str, Optional[LeagueRatings]] = {}
+
+
+def clear_ratings_cache() -> None:
+    _RATINGS_CACHE.clear()
+
+
+def load_league_ratings(
+    league: str,
+    *,
+    min_matches: int = 30,
+    xi: float = 0.0065,
+    l2_penalty: float = 0.35,
+    use_cache: bool = True,
+) -> Optional[LeagueRatings]:
+    """
+    Loads finished matches for `league` from SQLite historical_results,
+    fits a time-decayed L2-regularized Dixon-Coles MLE model, and caches it.
+    """
+    key = league.strip().lower()
+    if not key:
+        return None
+    if use_cache and key in _RATINGS_CACHE:
+        return _RATINGS_CACHE[key]
+
+    from data.storage import load_historical_results
+
+    rows = load_historical_results(league=league, limit=1500)
+    if len(rows) < min_matches:
+        if use_cache:
+            _RATINGS_CACHE[key] = None
+        return None
+
+    matches: list[HistoricalMatch] = []
+    for r in rows:
+        ko_raw = str(r.get("kickoff") or "").strip()
+        if not ko_raw:
+            continue
+        try:
+            ko_dt = datetime.fromisoformat(ko_raw.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        matches.append(
+            HistoricalMatch(
+                league=str(r.get("league") or league),
+                home=str(r["home"]),
+                away=str(r["away"]),
+                home_goals=int(r["home_goals"]),
+                away_goals=int(r["away_goals"]),
+                match_date=ko_dt,
+                home_xg=r.get("home_xg"),
+                away_xg=r.get("away_xg"),
+            )
+        )
+
+    ratings = fit_dixon_coles_league(
+        matches,
+        league=league,
+        xi=xi,
+        l2_penalty=l2_penalty,
+        min_matches=min_matches,
+    )
+    if use_cache:
+        _RATINGS_CACHE[key] = ratings
+    return ratings
+
+
