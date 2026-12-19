@@ -306,13 +306,12 @@ def _parse_unavailable_list(
 
         pos = _map_fotmob_position(d)
         pos_known = _has_explicit_position(d)
-        pos = _map_fotmob_position(d)
-        pos_known = _has_explicit_position(d)
         if not pos_known and position_lookup:
-            looked_up = position_lookup.get(clean_name.lower().strip())
+            looked_up = position_lookup.get(name.lower().strip())
             if looked_up is not None:
                 pos = looked_up
                 pos_known = True
+                
         status = _map_fotmob_status(raw_type, reason_text)
 
         if "performance" in d and player_rating is None:

@@ -8,6 +8,7 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
+from data.fotmob_xg_client import FotMobXGClient
 from engine.weekend_scanner import is_duplicate_fixture, scan_weekend_slate
 from booker.client import create_booking_code, fetch_match_quotes
 from engine.match_analyzer import analyze_any_match, parse_match_query
@@ -623,6 +624,7 @@ with tab_auto:
         try:
             fetcher = FootballDataFetcher()
             avail_client = FotMobAvailabilityClient(fotmob_client=FotMobLineupClient())
+            xg_client = FotMobXGClient()
             context_client = MatchContextClient()
             scout = AIScout() if use_ai_scout else None
             now_utc = datetime.now(timezone.utc)
@@ -739,6 +741,11 @@ with tab_auto:
                     except Exception as exc:
                         fm_status = f"Error: {exc}"
 
+                    try:
+                        fixture = xg_client.enrich_fixture_xg(fixture)
+                    except Exception as exc:
+                        fm_status = f"{fm_status} | xG err: {exc}"
+                        
                     ctx_err = ""
                     try:
                         fixture = context_client.enrich_fixture_context(
