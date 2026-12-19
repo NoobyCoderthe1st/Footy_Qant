@@ -16,76 +16,12 @@ from engine.quant_model import _is_youth_or_reserve_fixture
 from models.domain import Fixture
 from utils.team_registry import canonical_pair_key, team_similarity
 
-_SKIP_MARKERS = (
-    "women",
-    "fem",
-    "frauen",
-    "femenino",
-    "u17",
-    "u18",
-    "u19",
-    "u20",
-    "u21",
-    "u23",
-    "reserve",
-    "friendly",
-    "friendlies",
+from engine.pipeline import (
+    enrich_fixture,
+    is_duplicate_fixture,
+    should_skip_fixture as _should_skip_fixture,
+    to_utc as _to_utc,
 )
-
-
-def _to_utc(dt: datetime) -> datetime:
-    return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-
-def _should_skip_fixture(fx: Fixture) -> bool:
-    if _is_youth_or_reserve_fixture(fx):
-        return True
-    blob = f"{fx.league} {fx.home.name} {fx.away.name}".lower()
-    return any(tok in blob for tok in _SKIP_MARKERS)
-
-
-def is_duplicate_fixture(
-    home: str,
-    away: str,
-    seen_pairs: list[tuple[str, str]],
-    min_sim: float = 0.72,
-    avg_sim_floor: float = 0.78,
-) -> bool:
-    """Returns True if (home, away) matches an already-seen fixture by alias key or strict fuzzy match."""
-    pair = canonical_pair_key(home, away)
-    h_tok, a_tok = pair
-
-    def _token_contained(short: str, long: str) -> bool:
-        if len(short) < 4:
-            return False
-        if short == long:
-            return True
-        return bool(re.search(rf"\b{re.escape(short)}\b", long))
-
-    for s_home, s_away in seen_pairs:
-        s_h_tok, s_a_tok = canonical_pair_key(s_home, s_away)
-        if (s_h_tok, s_a_tok) == pair:
-            return True
-
-        # Skip fuzzy/substring match when trailing digits differ (e.g. HomeClub1 vs HomeClub10)
-        if h_tok[-1:].isdigit() or s_h_tok[-1:].isdigit():
-            if h_tok != s_h_tok:
-                continue
-        if a_tok[-1:].isdigit() or s_a_tok[-1:].isdigit():
-            if a_tok != s_a_tok:
-                continue
-
-        # Catch short-vs-long feed names like 'charlton' vs 'charlton athletic'
-        h_sub = _token_contained(h_tok, s_h_tok) or _token_contained(s_h_tok, h_tok)
-        a_sub = _token_contained(a_tok, s_a_tok) or _token_contained(s_a_tok, a_tok)
-        if h_sub and a_sub:
-            return True
-
-        h_sim = team_similarity(home, s_home)
-        a_sim = team_similarity(away, s_away)
-        if h_sim >= min_sim and a_sim >= min_sim and (h_sim + a_sim) / 2.0 >= avg_sim_floor:
-            return True
-    return False
 
 
 @dataclass
@@ -258,29 +194,26 @@ def scan_weekend_slate(
         if callable(progress_callback):
             progress_callback(idx, max(1, total), label)
 
-        if enrich_availability and avail_client is not None:
-            try:
-                fx = avail_client.enrich_fixture_availability(fx, d_str)
-                if fx.home.lineup_status == "UNCONFIRMED" and fx.away.lineup_status == "UNCONFIRMED":
-                    st_msg = getattr(avail_client, "last_status", "")
-                    if st_msg:
-                        warnings.append(f"avail {label}: {st_msg}")
-            except Exception as exc:
-                warnings.append(f"avail {label}: {exc}")
+        enr = enrich_fixture(
+            fx,
+            d_str,
+            avail_client=avail_client if enrich_availability else None,
+            xg_client=xg_client,
+            context_client=context_client if enrich_context else None,
+            fetch_recent_rosters=False,
+        )
+        fx = enr.fixture
+        warnings.extend(enr.warnings)
+        if (
+            enrich_availability
+            and avail_client is not None
+            and fx.home.lineup_status == "UNCONFIRMED"
+            and fx.away.lineup_status == "UNCONFIRMED"
+            and enr.fotmob_status
+            and enr.fotmob_status not in ("Skipped", "OK")
+        ):
+            warnings.append(f"avail {label}: {enr.fotmob_status}")
 
-        if xg_client is not None:
-            try:
-                fx = xg_client.enrich_fixture_xg(fx)
-            except Exception as exc:
-                warnings.append(f"xG {label}: {exc}")
-
-        if enrich_context and context_client is not None:
-            try:
-                fx = context_client.enrich_fixture_context(
-                    fx, d_str, fetch_recent_rosters=False
-                )
-            except Exception as exc:
-                warnings.append(f"context {label}: {exc}")
 
         quotes: list[MarketQuote] = []
         if quote_fn is not None:

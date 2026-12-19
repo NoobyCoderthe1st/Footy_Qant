@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from math import fsum
 from typing import Any, Callable, Literal, Optional
 
+from data.fotmob_xg_client import FotMobXGClient
+from engine.pipeline import enrich_fixture
 from pydantic import BaseModel, ConfigDict, Field
 from data.availability_client import FotMobAvailabilityClient
 from data.context_client import MatchContextClient
@@ -534,32 +536,17 @@ def analyze_any_match(
     if fx is None:
         return None, warnings
 
-    if enrich_availability:
-        try:
-            avail = FotMobAvailabilityClient(fotmob_client=FotMobLineupClient())
-            fx = avail.enrich_fixture_availability(fx, date_str)
-        except Exception as exc:
-            warnings.append(f"Availability enrichment failed: {exc}")
-
-    if enrich_availability:
-        try:
-            avail = FotMobAvailabilityClient(fotmob_client=FotMobLineupClient())
-            fx = avail.enrich_fixture_availability(fx, date_str)
-        except Exception as exc:
-            warnings.append(f"Availability enrichment failed: {exc}")
-
-    try:
-        from data.fotmob_xg_client import FotMobXGClient
-        fx = FotMobXGClient().enrich_fixture_xg(fx)
-    except Exception as exc:
-        warnings.append(f"xG enrichment failed: {exc}")
-
-    if enrich_context:
-        try:
-            ctx = MatchContextClient()
-            fx = ctx.enrich_fixture_context(fx, date_str, fetch_recent_rosters=True)
-        except Exception as exc:
-            warnings.append(f"Context enrichment failed: {exc}")
+    
+    enr = enrich_fixture(
+        fx,
+        date_str,
+        avail_client=FotMobAvailabilityClient(fotmob_client=FotMobLineupClient()) if enrich_availability else None,
+        xg_client=FotMobXGClient(),
+        context_client=MatchContextClient() if enrich_context else None,
+        fetch_recent_rosters=True,
+    )
+    fx = enr.fixture
+    warnings.extend(enr.warnings)
 
     quotes: list[MarketQuote] = []
     if quote_fn is not None:

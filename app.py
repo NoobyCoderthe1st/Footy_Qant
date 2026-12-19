@@ -8,6 +8,8 @@ import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 
+from engine.pipeline import enrich_fixture, is_duplicate_fixture
+from engine.weekend_scanner import scan_weekend_slate
 from data.fotmob_xg_client import FotMobXGClient
 from engine.weekend_scanner import is_duplicate_fixture, scan_weekend_slate
 from booker.client import create_booking_code, fetch_match_quotes
@@ -735,25 +737,17 @@ with tab_auto:
                     text=f"Enriching availability, context & screening {len(fixtures)} fixtures...",
                 )
                 for idx, fixture in enumerate(fixtures):
-                    try:
-                        fixture = avail_client.enrich_fixture_availability(fixture, date_str)
-                        fm_status = avail_client.last_status
-                    except Exception as exc:
-                        fm_status = f"Error: {exc}"
-
-                    try:
-                        fixture = xg_client.enrich_fixture_xg(fixture)
-                    except Exception as exc:
-                        fm_status = f"{fm_status} | xG err: {exc}"
-                        
-                    ctx_err = ""
-                    try:
-                        fixture = context_client.enrich_fixture_context(
-                            fixture, date_str, fetch_recent_rosters=False
-                        )
-                        ctx_err = context_client.last_error or ""
-                    except Exception as exc:
-                        ctx_err = str(exc)
+                    enr = enrich_fixture(
+                        fixture,
+                        date_str,
+                        avail_client=avail_client,
+                        xg_client=xg_client,
+                        context_client=context_client,
+                        fetch_recent_rosters=False,
+                    )
+                    fixture = enr.fixture
+                    fm_status = enr.fotmob_status
+                    ctx_err = enr.context_error
 
                     sel = propose_frontier_selection(fixture)
                     ai_status = "Skipped (non-candidate)"
