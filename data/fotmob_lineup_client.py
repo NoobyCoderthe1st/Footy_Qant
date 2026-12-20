@@ -252,9 +252,45 @@ def _build_position_lookup(*raw_groups: list[Any]) -> dict[str, PlayerPosition]:
     return lookup
 
 
+def _extract_player_season_stats(next_data: dict[str, Any]) -> dict[str, float]:
+    """Pulls current-season minutes, matches, starts, goals, assists from FotMob player page."""
+    data = _as_dict(_as_dict(_as_dict(next_data.get("props")).get("pageProps")).get("data"))
+    main_league = _as_dict(data.get("mainLeague"))
+    stats_out: dict[str, float] = {}
+
+    for item in _as_list(main_league.get("stats")):
+        d = _as_dict(item)
+        key_id = str(d.get("localizedTitleId") or d.get("title") or "").strip().lower()
+        raw_val = d.get("value")
+        try:
+            num = float(str(raw_val).replace(",", "").strip())
+        except (TypeError, ValueError):
+            continue
+        if key_id in ("minutes_played", "minutes played"):
+            stats_out["minutes"] = num
+        elif key_id in ("matches_uppercase", "matches"):
+            stats_out["matches"] = num
+        elif key_id in ("player_started_matches", "started"):
+            stats_out["started"] = num
+        elif key_id == "goals":
+            stats_out["goals"] = num
+        elif key_id == "assists":
+            stats_out["assists"] = num
+        elif key_id == "rating" and 0.0 <= num <= 10.0:
+            stats_out["rating"] = num
+
+    recent = _as_list(data.get("recentMatches"))
+    if recent:
+        stats_out["recent_mins_last_5"] = sum(
+            float(_as_dict(m).get("minutesPlayed") or 0.0) for m in recent[:5]
+        )
+    return stats_out
+
+
 def _parse_unavailable_list(
     raw_items: list[Any],
     position_lookup: Optional[dict[str, PlayerPosition]] = None,
+    player_stats_fn: Optional[Any] = None,
 ) -> list[PlayerAbsence]:
     absences: list[PlayerAbsence] = []
     seen: set[str] = set()
@@ -304,6 +340,29 @@ def _parse_unavailable_list(
             if 0.0 <= rv <= 10.0:
                 player_rating = round(rv, 2)
 
+        def _num(val: Any) -> Optional[float]:
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+            return None
+
+        player_id = d.get("id")
+        season_goals = _num(perf.get("seasonGoals")) or 0.0
+        season_assists = _num(perf.get("seasonAssists")) or 0.0
+        raw_mins = _num(perf.get("minutesPlayed") or d.get("minutesPlayed"))
+        raw_apps = _num(perf.get("matches") or perf.get("seasonMatches") or d.get("matches"))
+
+        if player_stats_fn is not None and player_id and (player_rating is not None or raw_mins is None):
+            p_stats = player_stats_fn(player_id) or {}
+            if p_stats:
+                raw_mins = p_stats.get("minutes", raw_mins)
+                raw_apps = p_stats.get("matches", raw_apps)
+                season_goals = p_stats.get("goals", season_goals)
+                season_assists = p_stats.get("assists", season_assists)
+                if player_rating is None and "rating" in p_stats:
+                    player_rating = round(float(p_stats["rating"]), 2)
+
+        gi = season_goals + season_assists
+
         pos = _map_fotmob_position(d)
         pos_known = _has_explicit_position(d)
         if not pos_known and position_lookup:
@@ -311,24 +370,57 @@ def _parse_unavailable_list(
             if looked_up is not None:
                 pos = looked_up
                 pos_known = True
-                
+
         status = _map_fotmob_status(raw_type, reason_text)
 
-        if "performance" in d and player_rating is None:
-            # No recorded season rating usually means a fringe player or long-term absentee
-            # already reflected in recent team attack/defense rates.
-            minutes_share = 0.20
+        if (
+            "performance" in d
+            and player_rating is None
+            and gi == 0.0
+            and raw_mins in (None, 0.0)
+            and raw_apps in (None, 0.0)
+        ):
+            # No recorded season rating, goals/assists, minutes, or appearances -> fringe player
+            # or long-term absentee already baked into recent team form.
+            minutes_share = 0.15
             goal_share = 0.01
-            repl_q = 0.80
+            repl_q = 0.85
+        elif player_rating is not None and raw_mins is None and raw_apps is None:
+            # FotMob omits minutes/apps in unavailable[]; scale lightly by seasonRating and G+A
+            if player_rating >= 7.15:
+                minutes_share = 0.78
+                repl_q = 0.45
+            elif player_rating >= 6.75:
+                minutes_share = 0.58
+                repl_q = 0.60
+            else:
+                minutes_share = 0.35
+                repl_q = 0.75
+
+            if gi > 0:
+                goal_share = round(max(0.03, min(0.45, gi / 22.0)), 2)
+            else:
+                goal_share = 0.04 if pos in ("FWD", "MID") else 0.02
+        elif raw_mins is not None or raw_apps is not None:
+            # If FotMob ever includes minutes/apps, use them directly
+            if raw_mins is not None:
+                minutes_share = round(max(0.05, min(1.0, raw_mins / 1440.0)), 2)
+            else:
+                minutes_share = round(max(0.05, min(1.0, (raw_apps or 0.0) / 16.0)), 2)
+
+            if gi > 0:
+                goal_share = round(max(0.02, min(0.45, gi / 22.0)), 2)
+            else:
+                goal_share = 0.05 if pos in ("FWD", "MID") else 0.02
+
+            repl_q = 0.80 if minutes_share < 0.25 else (0.50 if minutes_share >= 0.65 else 0.65)
         elif not pos_known:
-            # FotMob unavailable[] omits position; keep attack drag conservative (~1.75% per OUT)
-            # instead of applying a striker/creator penalty to defenders.
-            minutes_share = 0.50
-            goal_share = 0.05
-            repl_q = 0.65
+            minutes_share = 0.40
+            goal_share = 0.04
+            repl_q = 0.70
         else:
-            minutes_share = 0.75
-            goal_share = 0.18 if pos in ("FWD", "MID") else 0.03
+            minutes_share = 0.65
+            goal_share = 0.14 if pos in ("FWD", "MID") else 0.03
             repl_q = 0.55
 
         absences.append(
@@ -443,6 +535,7 @@ def _parse_lineup_payload(
     url: str,
     kickoff: Optional[datetime] = None,
     now_utc: Optional[datetime] = None,
+    player_stats_fn: Optional[Any] = None,
 ) -> Optional[FotMobLineupResult]:
     page_props = _as_dict(_as_dict(next_data.get("props")).get("pageProps"))
     content = _as_dict(page_props.get("content"))
@@ -487,8 +580,8 @@ def _parse_lineup_payload(
         _as_list(a_block.get("starters")),
         _as_list(a_block.get("subs")),
     )
-    h_abs = _parse_unavailable_list(_as_list(h_block.get("unavailable")), h_pos_lookup)
-    a_abs = _parse_unavailable_list(_as_list(a_block.get("unavailable")), a_pos_lookup)
+    h_abs = _parse_unavailable_list(_as_list(h_block.get("unavailable")), h_pos_lookup, player_stats_fn)
+    a_abs = _parse_unavailable_list(_as_list(a_block.get("unavailable")), a_pos_lookup, player_stats_fn)
 
     match_id = str(lineup.get("matchId") or url.rstrip("/").split("/")[-1])
     return FotMobLineupResult(
@@ -540,10 +633,9 @@ class FotMobLineupClient:
 
     def _get_html(self, url: str, timeout: int = 10) -> tuple[str, Optional[str]]:
         last_err: Optional[str] = None
-        resp = self.session.get(url, timeout=timeout, allow_redirects=True)
         for attempt in range(2):
             try:
-                resp = self.session.get(url, timeout=timeout)
+                resp = self.session.get(url, timeout=timeout, allow_redirects=True)
                 if resp.status_code != 200:
                     return "", f"HTTP {resp.status_code}"
                 return resp.text or "", None
@@ -570,6 +662,7 @@ class FotMobLineupClient:
                 return raw.decode("utf-8", errors="replace"), None
         except Exception as exc:
             return "", _short_err(f"{exc} (after {last_err})" if last_err else str(exc))
+
 
     def _get_daily_index(self, date_str: str) -> list[dict[str, str]]:
         if date_str in self._daily_index_cache:
@@ -745,7 +838,25 @@ class FotMobLineupClient:
         self.last_error = self.last_error or "no FotMob match URL found"
         return None
     
-        
+
+    def fetch_player_minutes(self, player_id: int | str, date_str: str) -> dict[str, float]:
+        pid = str(player_id).strip()
+        if not pid:
+            return {}
+        disk_key = f"fotmob_player_{pid}"
+        cached = get_cached(date_str, disk_key)
+        if isinstance(cached, dict):
+            return {k: float(v) for k, v in cached.items() if isinstance(v, (int, float))}
+
+        html, err = self._get_html(f"{FOTMOB_BASE}/players/{pid}", timeout=8)
+        if err or not html:
+            return {}
+        stats = _extract_player_season_stats(_extract_next_data(html))
+        if stats:
+            set_cached(date_str, disk_key, stats)
+        return stats
+
+
     def fetch_fixture_lineup(
         self,
         fixture: Fixture,
@@ -814,7 +925,9 @@ class FotMobLineupClient:
             url=url,
             kickoff=fixture.kickoff,
             now_utc=now_utc,
+            player_stats_fn=lambda pid: self.fetch_player_minutes(pid, date_str),
         )
+        
         if parsed is None:
             self.last_error = self.last_error or "match page lacked content.lineup"
             return stale
@@ -838,3 +951,38 @@ class FotMobLineupClient:
         )
         self._match_cache[url] = parsed
         return parsed
+
+
+def _extract_player_season_stats(next_data: dict[str, Any]) -> dict[str, float]:
+    """Pulls current-season Minutes played, Matches, Started, Goals, Assists from a player page."""
+    data = _as_dict(_as_dict(_as_dict(next_data.get("props")).get("pageProps")).get("data"))
+    main_league = _as_dict(data.get("mainLeague"))
+    stats_out: dict[str, float] = {}
+
+    for item in _as_list(main_league.get("stats")):
+        d = _as_dict(item)
+        title = str(d.get("title") or "").strip().lower()
+        raw_val = d.get("value")
+        try:
+            num = float(str(raw_val).replace(",", "").strip())
+        except (TypeError, ValueError):
+            continue
+        if "minute" in title:
+            stats_out["minutes"] = num
+        elif title == "matches":
+            stats_out["matches"] = num
+        elif "start" in title:
+            stats_out["started"] = num
+        elif title == "goals":
+            stats_out["goals"] = num
+        elif title == "assists":
+            stats_out["assists"] = num
+
+    recent = _as_list(data.get("recentMatches"))
+    if recent:
+        last_5 = recent[:5]
+        stats_out["recent_mins_last_5"] = sum(
+            float(_as_dict(m).get("minutesPlayed") or 0.0) for m in last_5
+        )
+    return stats_out
+
