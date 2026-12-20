@@ -252,6 +252,7 @@ def _build_position_lookup(*raw_groups: list[Any]) -> dict[str, PlayerPosition]:
     return lookup
 
 
+
 def _extract_player_season_stats(next_data: dict[str, Any]) -> dict[str, float]:
     """Pulls current-season minutes, matches, starts, goals, assists from FotMob player page."""
     data = _as_dict(_as_dict(_as_dict(next_data.get("props")).get("pageProps")).get("data"))
@@ -284,6 +285,21 @@ def _extract_player_season_stats(next_data: dict[str, Any]) -> dict[str, float]:
         stats_out["recent_mins_last_5"] = sum(
             float(_as_dict(m).get("minutesPlayed") or 0.0) for m in recent[:5]
         )
+        latest_match = _as_dict(recent[0])
+        latest_raw = str(
+            _as_dict(latest_match.get("matchDate")).get("utcTime")
+            or latest_match.get("matchDate")
+            or ""
+        ).strip()
+        if latest_raw:
+            try:
+                latest_dt = datetime.fromisoformat(latest_raw.replace("Z", "+00:00"))
+                if latest_dt.tzinfo is None:
+                    latest_dt = latest_dt.replace(tzinfo=timezone.utc)
+                days_ago = (datetime.now(timezone.utc) - latest_dt).days
+                stats_out["days_since_last_match"] = float(max(0, days_ago))
+            except ValueError:
+                pass
     return stats_out
 
 
@@ -363,6 +379,18 @@ def _parse_unavailable_list(
 
         gi = season_goals + season_assists
 
+        days_since_last: Optional[float] = None
+        if player_stats_fn is not None and player_id and (player_rating is not None or raw_mins is None):
+            p_stats = player_stats_fn(player_id) or {}
+            if p_stats:
+                raw_mins = p_stats.get("minutes", raw_mins)
+                raw_apps = p_stats.get("matches", raw_apps)
+                season_goals = p_stats.get("goals", season_goals)
+                season_assists = p_stats.get("assists", season_assists)
+                days_since_last = p_stats.get("days_since_last_match")
+                if player_rating is None and "rating" in p_stats:
+                    player_rating = round(float(p_stats["rating"]), 2)
+
         pos = _map_fotmob_position(d)
         pos_known = _has_explicit_position(d)
         if not pos_known and position_lookup:
@@ -373,13 +401,20 @@ def _parse_unavailable_list(
 
         status = _map_fotmob_status(raw_type, reason_text)
 
-        if (
+        if days_since_last is not None and days_since_last > 45:
+            # Long-term absentee (e.g. last played May 2026): already baked into
+            # recent team form/xG, so do not double-count.
+            minutes_share = 0.05
+            goal_share = 0.01
+            repl_q = 0.95
+        elif (
             "performance" in d
             and player_rating is None
             and gi == 0.0
             and raw_mins in (None, 0.0)
             and raw_apps in (None, 0.0)
         ):
+
             # No recorded season rating, goals/assists, minutes, or appearances -> fringe player
             # or long-term absentee already baked into recent team form.
             minutes_share = 0.15
@@ -436,6 +471,7 @@ def _parse_unavailable_list(
             )
         )
     return absences
+    
 
 
 def _parse_starter_names(raw_items: list[Any]) -> list[str]:
@@ -927,7 +963,7 @@ class FotMobLineupClient:
             now_utc=now_utc,
             player_stats_fn=lambda pid: self.fetch_player_minutes(pid, date_str),
         )
-        
+
         if parsed is None:
             self.last_error = self.last_error or "match page lacked content.lineup"
             return stale
@@ -951,38 +987,3 @@ class FotMobLineupClient:
         )
         self._match_cache[url] = parsed
         return parsed
-
-
-def _extract_player_season_stats(next_data: dict[str, Any]) -> dict[str, float]:
-    """Pulls current-season Minutes played, Matches, Started, Goals, Assists from a player page."""
-    data = _as_dict(_as_dict(_as_dict(next_data.get("props")).get("pageProps")).get("data"))
-    main_league = _as_dict(data.get("mainLeague"))
-    stats_out: dict[str, float] = {}
-
-    for item in _as_list(main_league.get("stats")):
-        d = _as_dict(item)
-        title = str(d.get("title") or "").strip().lower()
-        raw_val = d.get("value")
-        try:
-            num = float(str(raw_val).replace(",", "").strip())
-        except (TypeError, ValueError):
-            continue
-        if "minute" in title:
-            stats_out["minutes"] = num
-        elif title == "matches":
-            stats_out["matches"] = num
-        elif "start" in title:
-            stats_out["started"] = num
-        elif title == "goals":
-            stats_out["goals"] = num
-        elif title == "assists":
-            stats_out["assists"] = num
-
-    recent = _as_list(data.get("recentMatches"))
-    if recent:
-        last_5 = recent[:5]
-        stats_out["recent_mins_last_5"] = sum(
-            float(_as_dict(m).get("minutesPlayed") or 0.0) for m in last_5
-        )
-    return stats_out
-
