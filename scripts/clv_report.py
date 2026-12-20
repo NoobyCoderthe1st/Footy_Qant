@@ -4,6 +4,7 @@ import statistics
 import sys
 from collections import defaultdict
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -12,6 +13,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from data.storage import get_db_path, init_db
+from utils.team_registry import team_similarity
+
 
 
 def _market_bucket(market: str) -> str:
@@ -31,79 +34,79 @@ def _load_clv_pairs(
 ) -> list[dict[str, Any]]:
     """
     Joins execution closing lines (football_com_live) with sharp benchmark lines
-    (pinnacle_sharp) on normalized market, outcome, and specifier, and left-joins
-    settlements for realized outcome context.
+    (pinnacle_sharp) using exact match_key first, then team_similarity + kickoff
+    window fallback, and looks up settlements for realized outcome context.
     """
     target = init_db(db_path, auto_migrate=(db_path is None))
-    where_clause = (
-        "AND LOWER(CASE WHEN UPPER(TRIM(fb.market)) = '1X2 - 2UP' THEN '1X2' ELSE fb.market END) = LOWER(?)"
-        if market_filter
-        else ""
-    )
-    params: tuple[Any, ...] = (market_filter,) if market_filter else ()
-
-    query = f"""
-        SELECT
-            fb.match_key,
-            fb.kickoff,
-            fb.home,
-            fb.away,
-            fb.market,
-            fb.outcome,
-            fb.specifier,
-            fb.closing_odds       AS fb_odds,
-            fb.closing_fair_prob  AS fb_fair_prob,
-            pin.closing_odds      AS pin_odds,
-            pin.closing_fair_prob AS pin_fair_prob,
-            fb.captured_at        AS fb_captured_at,
-            pin.captured_at       AS pin_captured_at,
-            s.final_score
-        FROM closing_lines fb
-        INNER JOIN closing_lines pin
-            ON  fb.match_key = pin.match_key
-            AND (
-                CASE
-                    WHEN UPPER(TRIM(fb.market)) = '1X2 - 2UP' THEN '1X2'
-                    ELSE fb.market
-                END
-            ) = pin.market
-            AND fb.outcome   = pin.outcome
-            AND fb.specifier = pin.specifier
-        LEFT JOIN settlements s
-            ON fb.match_key = s.match_key
-        WHERE fb.source  = 'football_com_live'
-          AND pin.source = 'pinnacle_sharp'
-          AND fb.closing_odds IS NOT NULL
-          AND pin.closing_fair_prob IS NOT NULL
-          {where_clause}
-        ORDER BY COALESCE(fb.kickoff, fb.captured_at) DESC
-    """
+    target_mkt_group = _market_group(market_filter) if market_filter else None
 
     with closing(sqlite3.connect(str(target))) as conn:
         conn.row_factory = sqlite3.Row
-        rows = conn.execute(query, params).fetchall()
+        fb_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT *
+                FROM closing_lines
+                WHERE source = 'football_com_live'
+                  AND closing_odds IS NOT NULL
+                ORDER BY COALESCE(kickoff, captured_at) DESC
+                """
+            ).fetchall()
+        ]
+        pin_rows = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT *
+                FROM closing_lines
+                WHERE source = 'pinnacle_sharp'
+                  AND closing_fair_prob IS NOT NULL
+                """
+            ).fetchall()
+        ]
+        scores_by_key = {
+            str(r["match_key"]): str(r["final_score"])
+            for r in conn.execute(
+                "SELECT match_key, final_score FROM settlements WHERE final_score IS NOT NULL"
+            ).fetchall()
+        }
 
     results: list[dict[str, Any]] = []
-    for r in rows:
-        fb_odds = float(r["fb_odds"])
-        pin_fair_prob = float(r["pin_fair_prob"])
+    for fb in fb_rows:
+        if target_mkt_group and _market_group(str(fb.get("market") or "")) != target_mkt_group:
+            continue
+
+        pin = _find_best_pinnacle_row(fb, pin_rows)
+        if pin is None:
+            continue
+
+        fb_odds = float(fb["closing_odds"])
+        pin_fair_prob = float(pin["closing_fair_prob"])
         true_clv = (fb_odds * pin_fair_prob) - 1.0
         pin_fair_odds = (1.0 / pin_fair_prob) if pin_fair_prob > 0 else None
+
+        final_score = (
+            scores_by_key.get(str(fb.get("match_key") or ""))
+            or scores_by_key.get(str(pin.get("match_key") or ""))
+            or "-"
+        )
+
         results.append(
             {
-                "match_key": r["match_key"],
-                "kickoff": (r["kickoff"] or "")[:16].replace("T", " "),
-                "match": f"{r['home']} vs {r['away']}",
-                "market": r["market"],
-                "market_bucket": _market_bucket(r["market"]),
-                "outcome": r["outcome"],
-                "specifier": r["specifier"] or "",
+                "match_key": fb["match_key"],
+                "kickoff": (fb.get("kickoff") or "")[:16].replace("T", " "),
+                "match": f"{fb['home']} vs {fb['away']}",
+                "market": fb["market"],
+                "market_bucket": _market_bucket(str(fb["market"])),
+                "outcome": fb["outcome"],
+                "specifier": fb.get("specifier") or "",
                 "fb_odds": fb_odds,
-                "pin_odds": float(r["pin_odds"]) if r["pin_odds"] is not None else None,
+                "pin_odds": float(pin["closing_odds"]) if pin.get("closing_odds") is not None else None,
                 "pin_fair_odds": pin_fair_odds,
                 "pin_fair_prob": pin_fair_prob,
                 "true_clv": true_clv,
-                "final_score": r["final_score"] or "-",
+                "final_score": final_score,
             }
         )
     return results
@@ -197,6 +200,88 @@ def print_clv_report(
     )
 
     _print_market_summary(pairs)
+
+
+def _parse_iso_utc(raw: Any) -> Optional[datetime]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _market_group(market: str) -> str:
+    m = (market or "").strip().lower()
+    if m.startswith("1x2"):
+        return "1X2"
+    if "double chance" in m or m == "dc":
+        return "DC"
+    if "over/under" in m or "total" in m or m == "o/u":
+        return "O/U"
+    return m
+
+
+def _find_best_pinnacle_row(
+    fb_row: dict[str, Any],
+    pin_rows: list[dict[str, Any]],
+    max_ko_diff_hours: float = 2.0,
+    min_sim: float = 0.65,
+) -> Optional[dict[str, Any]]:
+    """
+    Matches a football_com_live row against pinnacle_sharp rows:
+      1. Exact match_key + market_group + outcome + specifier
+      2. Fallback: team_similarity(home) & team_similarity(away) + kickoff within ±2h
+    """
+    fb_mk = str(fb_row.get("match_key") or "").strip().lower()
+    fb_mg = _market_group(str(fb_row.get("market") or ""))
+    fb_out = str(fb_row.get("outcome") or "").strip().lower()
+    fb_spec = str(fb_row.get("specifier") or "").strip().lower()
+    fb_ko = _parse_iso_utc(fb_row.get("kickoff"))
+    fb_home = str(fb_row.get("home") or "")
+    fb_away = str(fb_row.get("away") or "")
+    
+    
+
+    # Filter Pinnacle candidates to the same market/outcome/specifier first
+    candidates = [
+        p for p in pin_rows
+        if _market_group(str(p.get("market") or "")) == fb_mg
+        and str(p.get("outcome") or "").strip().lower() == fb_out
+        and str(p.get("specifier") or "").strip().lower() == fb_spec
+    ]
+    if not candidates:
+        return None
+
+    # 1. Fast path: exact match_key
+    for p in candidates:
+        if str(p.get("match_key") or "").strip().lower() == fb_mk:
+            return p
+
+    # 2. Fallback: normalized team similarity + kickoff window
+    best: Optional[dict[str, Any]] = None
+    best_score = 0.0
+    for p in candidates:
+        if fb_ko is not None:
+            p_ko = _parse_iso_utc(p.get("kickoff"))
+            if p_ko is not None:
+                diff_hrs = abs((fb_ko - p_ko).total_seconds()) / 3600.0
+                if diff_hrs > max_ko_diff_hours:
+                    continue
+
+        h_sim = team_similarity(fb_home, str(p.get("home") or ""))
+        a_sim = team_similarity(fb_away, str(p.get("away") or ""))
+        if h_sim < 0.55 or a_sim < 0.55:
+            continue
+
+        avg = (h_sim + a_sim) / 2.0
+        if avg >= min_sim and avg > best_score:
+            best_score = avg
+            best = p
+
+    return best
 
 
 def main() -> None:
