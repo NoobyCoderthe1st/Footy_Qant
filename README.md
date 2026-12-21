@@ -6,7 +6,8 @@ A Python sports-betting automation and quantitative analysis app. It collects fi
 
 2) Dashboard Preview
 
-![Streamlit Dashboard Preview](docs/dashboard.png)
+<img width="1366" height="2267" alt="screencapture-localhost-8501-2026-12-21-13_24_10" src="https://github.com/user-attachments/assets/20cd865f-c3bf-4a3b-8fdc-714477a4fa23" />
+
 
 ---------------------------------------------------------------
 
