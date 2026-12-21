@@ -97,8 +97,13 @@ def test_espn_summary_injuries_and_confirmed_xi() -> None:
     )
 
     flow = analyze_match_flow(fx)
-    assert "Lena Oberdorf (OUT" in flow.script_rationale
-    assert "Aitana Bonmati (SUSPENDED" in flow.script_rationale
+    assert "Lena Oberdorf" not in flow.script_rationale
+
+    # Verified starter should still surface in script_rationale
+    h_abs[0] = h_abs[0].model_copy(update={"minutes_share": 0.80, "goal_involvement_share": 0.20})
+    fx_starter = fx.model_copy(update={"home": fx.home.model_copy(update={"absences": h_abs})})
+    flow_starter = analyze_match_flow(fx_starter)
+    assert "Lena Oberdorf (OUT" in flow_starter.script_rationale
 
 
 def test_espn_fixture_id_uses_summary_fast_path(monkeypatch) -> None:

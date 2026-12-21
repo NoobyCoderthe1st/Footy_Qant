@@ -114,6 +114,54 @@ def _map_absence_status(raw_type: Any, reason_text: str) -> AbsenceStatus:
     return "OUT"
 
 
+def player_absence_impact(p: PlayerAbsence) -> float:
+    """
+    Weighted on-pitch impact score for a single missing player (0.0 to ~1.0).
+    Fringe players with low minutes_share and low goal involvement score < 0.25.
+    """
+    mins = max(0.0, min(1.0, float(p.minutes_share)))
+    gi = max(0.0, min(1.0, float(p.goal_involvement_share)))
+    status_mult = 0.50 if p.status == "DOUBTFUL" else 1.0
+    rep_penalty = max(0.10, min(1.0, 1.0 - float(p.replacement_quality) * 0.5))
+
+    if p.position in ("FWD", "MID"):
+        base = 0.65 * mins + 0.35 * min(1.0, gi * 2.5)
+    else:
+        base = 0.85 * mins + 0.15 * min(1.0, gi * 2.5)
+
+    return round(base * status_mult * rep_penalty, 3)
+
+
+def summarize_team_availability(absences: list[PlayerAbsence]) -> dict[str, Any]:
+    """
+    Classifies a team's absences by summed impact score instead of raw headcount.
+    """
+    scored = [(p.name, p.position, player_absence_impact(p)) for p in absences]
+    total_impact = round(sum(s for _, _, s in scored), 3)
+    meaningful = [item for item in scored if item[2] >= 0.25]
+
+    if total_impact < 0.25:
+        label = "FULL_STRENGTH"
+        att_mult, def_mult = 1.0, 1.0
+    elif total_impact < 0.85:
+        label = "MINOR_ROTATION"
+        att_mult, def_mult = 0.97, 1.02
+    elif total_impact < 1.60:
+        label = "KEY_ABSENCE"
+        att_mult, def_mult = 0.93, 1.06
+    else:
+        label = "MAJOR_CRISIS"
+        att_mult, def_mult = 0.88, 1.12
+
+    return {
+        "label": label,
+        "total_impact": total_impact,
+        "meaningful_absences": meaningful,
+        "attack_lambda_mult": att_mult,
+        "defense_lambda_mult": def_mult,
+    }
+
+
 def _parse_espn_events_index(raw_events: list[Any], fallback_slug: str = "all") -> list[dict[str, str]]:
     index: list[dict[str, str]] = []
     for ev in raw_events:
@@ -455,9 +503,9 @@ class AvailabilityClient:
                     position=pos,
                     status=status,
                     reason=reason[:80],
-                    minutes_share=0.75,
-                    goal_involvement_share=0.18 if pos in ("FWD", "MID") else 0.03,
-                    replacement_quality=0.55,
+                    minutes_share=0.20,  # conservative default when feed omits minutes
+                    goal_involvement_share=0.05 if pos in ("FWD", "MID") else 0.01,
+                    replacement_quality=0.65,
                 )
             )
         return absences

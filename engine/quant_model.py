@@ -463,7 +463,7 @@ def _estimate_lambdas(fixture: Fixture, xg_weight: float = 0.75) -> tuple[float,
         lam_h = raw_lam_h * h_mom * (1.0 + 0.14 * rank_edge) * h_own_att * a_opp_att
         lam_a = raw_lam_a * a_mom * (1.0 - 0.14 * rank_edge) * a_own_att * h_opp_att
 
-    # Match-level tempo suppressors
+    # Msatch-level tempo suppressors
     if ctx.mutual_draw_benefit:
         lam_h *= 0.86
         lam_a *= 0.86

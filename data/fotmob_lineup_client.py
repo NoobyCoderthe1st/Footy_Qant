@@ -473,7 +473,6 @@ def _parse_unavailable_list(
     return absences
     
 
-
 def _parse_starter_names(raw_items: list[Any]) -> list[str]:
     names: list[str] = []
     for item in raw_items:
