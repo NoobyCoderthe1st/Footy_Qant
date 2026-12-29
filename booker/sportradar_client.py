@@ -15,10 +15,9 @@ from models.domain import Fixture, FormChar, TeamMetrics
 GISMO_BASE_URL = "https://lmt.fn.sportradar.com/common/en/Etc:UTC/gismo"
 FB_SEARCH_URL = "https://www.football.com/api/ng/factsCenter/event/search"
 
-DEFAULT_SPORTRADAR_TOKEN = (
-    "exp=1797445509~acl=/*~data=eyJvIjoiaHR0cHM6Ly93d3cuZm9vdGJhbGwuY29tIiwiYSI6IjYzODg0NmI5M2IyM2VjZmM5NGNlMWE2ZDQ1YjFkYmU2IiwiYWN0Ijoib3JpZ2luY2hlY2siLCJvc3JjIjoib3JpZ2luIn0"
-    "~hmac=6958b62b134f0a64adf16ab0a4216359e8e7f7f0cb615b83e9ceea1751d34e51"
-)
+load_dotenv()
+
+DEFAULT_SPORTRADAR_TOKEN = os.getenv("SPORTRADAR_TOKEN")
 
 TIER_2_KEYWORDS = (
     "liga 2",

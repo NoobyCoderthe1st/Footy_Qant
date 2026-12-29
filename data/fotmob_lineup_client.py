@@ -367,16 +367,6 @@ def _parse_unavailable_list(
         raw_mins = _num(perf.get("minutesPlayed") or d.get("minutesPlayed"))
         raw_apps = _num(perf.get("matches") or perf.get("seasonMatches") or d.get("matches"))
 
-        if player_stats_fn is not None and player_id and (player_rating is not None or raw_mins is None):
-            p_stats = player_stats_fn(player_id) or {}
-            if p_stats:
-                raw_mins = p_stats.get("minutes", raw_mins)
-                raw_apps = p_stats.get("matches", raw_apps)
-                season_goals = p_stats.get("goals", season_goals)
-                season_assists = p_stats.get("assists", season_assists)
-                if player_rating is None and "rating" in p_stats:
-                    player_rating = round(float(p_stats["rating"]), 2)
-
         gi = season_goals + season_assists
 
         days_since_last: Optional[float] = None
@@ -387,6 +377,7 @@ def _parse_unavailable_list(
                 raw_apps = p_stats.get("matches", raw_apps)
                 season_goals = p_stats.get("goals", season_goals)
                 season_assists = p_stats.get("assists", season_assists)
+                gi = season_goals + season_assists
                 days_since_last = p_stats.get("days_since_last_match")
                 if player_rating is None and "rating" in p_stats:
                     player_rating = round(float(p_stats["rating"]), 2)
@@ -435,7 +426,7 @@ def _parse_unavailable_list(
             if gi > 0:
                 goal_share = round(max(0.03, min(0.45, gi / 22.0)), 2)
             else:
-                goal_share = 0.04 if pos in ("FWD", "MID") else 0.02
+                goal_share = 0.05 if pos in ("FWD", "MID") else 0.03
         elif raw_mins is not None or raw_apps is not None:
             # If FotMob ever includes minutes/apps, use them directly
             if raw_mins is not None:
@@ -455,7 +446,7 @@ def _parse_unavailable_list(
             repl_q = 0.70
         else:
             minutes_share = 0.65
-            goal_share = 0.14 if pos in ("FWD", "MID") else 0.03
+            goal_share = 0.18 if pos in ("FWD", "MID") else 0.03
             repl_q = 0.55
 
         absences.append(

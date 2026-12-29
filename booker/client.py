@@ -521,6 +521,58 @@ def book_picks(picks: list[dict], delay: float = 0.5) -> str:
 
     return create_booking_code(selections)
 
+
+def fetch_booking_code(share_code: str) -> list[dict]:
+    """
+    Fetches an existing Football.com booking code via GET /orders/share/{code}
+    and returns normalized leg dicts with event_id, home, away, market, specifier,
+    outcome, odds, and order_payload.
+    """
+    code = share_code.strip().upper()
+    if not code:
+        raise ValueError("Booking code cannot be empty.")
+
+    res = _request_with_retry("GET", f"{BASE_URL}/orders/share/{code}")
+    payload = res.json()
+
+    if payload.get("bizCode") != 10000:
+        raise RuntimeError(f"Booking code lookup failed for '{code}': {payload.get('message')}")
+
+    outcomes = (payload.get("data") or {}).get("outcomes") or []
+    legs: list[dict] = []
+    for item in outcomes:
+        markets = item.get("markets") or []
+        mkt = markets[0] if markets else {}
+        mkt_outcomes = mkt.get("outcomes") or []
+        out = mkt_outcomes[0] if mkt_outcomes else {}
+
+        event_id = str(item.get("eventId") or "")
+        market_id = str(mkt.get("id") or "")
+        specifier = mkt.get("specifier")
+        outcome_id = str(out.get("id") or "")
+        odds_dec = _to_decimal(out.get("odds"))
+
+        legs.append(
+            {
+                "event_id": event_id,
+                "home": str(item.get("homeTeamName") or "").strip(),
+                "away": str(item.get("awayTeamName") or "").strip(),
+                "kickoff": item.get("estimateStartTime"),
+                "market": str(mkt.get("desc") or mkt.get("name") or "").strip(),
+                "specifier": specifier,
+                "outcome": str(out.get("desc") or "").strip(),
+                "odds": float(odds_dec) if odds_dec is not None else None,
+                "order_payload": {
+                    "eventId": event_id,
+                    "marketId": market_id,
+                    "specifier": specifier,
+                    "outcomeId": outcome_id,
+                },
+            }
+        )
+    return legs
+
+
 def load_picks(filepath: str | Path) -> list[dict]:
     """Loads and validates a list of picks from a JSON file."""
     path = Path(filepath)
