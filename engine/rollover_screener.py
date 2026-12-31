@@ -67,6 +67,41 @@ def _calibrate_prob(raw_p: float, bucket_rates: dict[int, float], shrink: float 
     return round((1.0 - shrink) * raw_p + shrink * emp, 4)
 
 
+import time
+
+_STATS_CACHE: dict[str, tuple[float, object, dict[int, float]]] = {}
+_STATS_CACHE_TTL_SEC = 300.0  # 5 minutes
+
+
+def _cached_forebet_stats(
+    match_date: str,
+    limit: int = 25000,
+    min_bucket_samples: int = 25,
+):
+    """Caches evaluated league Brier scores and bucket calibration for 5 minutes."""
+    now = time.monotonic()
+    hit = _STATS_CACHE.get(match_date)
+    if hit is not None and (now - hit[0]) < _STATS_CACHE_TTL_SEC:
+        return hit[1], hit[2]
+
+    eval_summary = evaluate_forebet_benchmarks(limit=limit)
+    hist_rows = load_forebet_benchmarks(limit=limit)
+    settled_hist = [
+        r for r in hist_rows
+        if str(r.get("match_date") or "") < match_date
+    ]
+    bucket_rates = _compute_bucket_calibration(
+        settled_hist, min_bucket_samples=min_bucket_samples
+    )
+    _STATS_CACHE[match_date] = (now, eval_summary, bucket_rates)
+    return eval_summary, bucket_rates
+
+
+def clear_forebet_stats_cache() -> None:
+    """Call after syncing a new daily slate or running a backfill."""
+    _STATS_CACHE.clear()
+
+
 def build_rollover_slate(
     match_date: str,
     min_prob: float = 0.55,
@@ -75,8 +110,9 @@ def build_rollover_slate(
     max_legs: int = 3,
     require_known_league: bool = False,
 ) -> list[RolloverCandidate]:
-    """Ranks daily Forebet rows using rolling league Brier scores and empirical calibration."""
-    eval_summary = evaluate_forebet_benchmarks(limit=10000)
+    """Ranks daily Forebet rows using cached rolling league Brier scores and empirical calibration."""
+    eval_summary, bucket_rates = _cached_forebet_stats(match_date)
+
     league_briers: dict[str, float] = {
         row["league_tag"]: row["brier_1x2"]
         for row in eval_summary.by_league
@@ -85,6 +121,8 @@ def build_rollover_slate(
     league_counts: dict[str, int] = {
         row["league_tag"]: row["n"] for row in eval_summary.by_league
     }
+
+    rows = load_forebet_benchmarks(match_date=match_date, limit=1000)
 
     # Build empirical calibration from historical settled rows (excluding target date)
     hist_rows = load_forebet_benchmarks(limit=10000)

@@ -2136,6 +2136,9 @@ with tab_rollover:
 
                 rows = fetch_forebet_all(rb_date)
                 n = save_forebet_rows(rows, rb_date)
+                
+                from engine.rollover_screener import clear_forebet_stats_cache
+                clear_forebet_stats_cache()
                 st.success(f"Saved {n} Forebet rows for {rb_date}.")
                 st.rerun()
             except Exception as exc:
