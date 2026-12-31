@@ -1025,3 +1025,118 @@ def evaluate_tactical_matchup(
         "avoid_markets": [],
         "note": "No strong tactical mismatch detected.",
     }
+
+
+def _safe_div(num: float, den: float) -> float:
+    return round(num / den, 2) if den > 0 else 0.0
+
+
+def evaluate_rich_forebet_signals(rich: dict[str, Any]) -> dict[str, Any]:
+    """Full venue-split, HT1/HT2, goals-timing, and market-edge analysis from parse_forebet_rich_html()."""
+    h_ft = rich.get("home", {}).get("ft", {})
+    a_ft = rich.get("away", {}).get("ft", {})
+    h_ht1 = rich.get("home", {}).get("ht1", {})
+    a_ht1 = rich.get("away", {}).get("ht1", {})
+    h_ht2 = rich.get("home", {}).get("ht2", {})
+    a_ht2 = rich.get("away", {}).get("ht2", {})
+
+    if not h_ft or not a_ft:
+        return {"flags": [], "suggested_markets": [], "warnings": [], "comparison": [], "markets": []}
+
+    h_pl = max(1, h_ft["pl"][1])
+    a_pl = max(1, a_ft["pl"][2])
+
+    h_gf_pg, h_ga_pg = _safe_div(h_ft["scr"][1], h_pl), _safe_div(h_ft["cnd"][1], h_pl)
+    a_gf_pg, a_ga_pg = _safe_div(a_ft["scr"][2], a_pl), _safe_div(a_ft["cnd"][2], a_pl)
+    h_da_pg = _safe_div(h_ft["dan_attacks"][1], h_pl)
+    a_da_pg = _safe_div(a_ft["dan_attacks"][2], a_pl)
+    h_sh_pg = _safe_div(h_ft["shots_total"][1], h_pl)
+    a_sh_pg = _safe_div(a_ft["shots_total"][2], a_pl)
+    h_sot_pg = _safe_div(h_ft["shots_on_target"][1], h_pl)
+    a_sot_pg = _safe_div(a_ft["shots_on_target"][2], a_pl)
+    h_crn_pg = _safe_div(h_ft["total_corners"][1], h_pl)
+    a_crn_pg = _safe_div(a_ft["total_corners"][2], a_pl)
+    h_yc_pg = _safe_div(h_ft["yellowcards"][1], h_pl)
+    a_yc_pg = _safe_div(a_ft["yellowcards"][2], a_pl)
+
+    h_u25_pct = round((h_ft["un2.5"][1] / h_pl) * 100)
+    a_u25_pct = round((a_ft["un2.5"][2] / a_pl) * 100)
+    h_btts_pct = round((h_ft["bts"][1] / h_pl) * 100)
+    a_btts_pct = round((a_ft["bts"][2] / a_pl) * 100)
+
+    comparison = [
+        {"Metric": "Sample (Venue)", "Home (at H)": f"{h_pl} games", "Away (at A)": f"{a_pl} games"},
+        {"Metric": "GF / GA per game", "Home (at H)": f"{h_gf_pg} / {h_ga_pg}", "Away (at A)": f"{a_gf_pg} / {a_ga_pg}"},
+        {"Metric": "HT1 GF / GA", "Home (at H)": f"{h_ht1['scr'][1]} / {h_ht1['cnd'][1]}", "Away (at A)": f"{a_ht1['scr'][2]} / {a_ht1['cnd'][2]}"},
+        {"Metric": "HT2 GF / GA", "Home (at H)": f"{h_ht2['scr'][1]} / {h_ht2['cnd'][1]}", "Away (at A)": f"{a_ht2['scr'][2]} / {a_ht2['cnd'][2]}"},
+        {"Metric": "Possession", "Home (at H)": f"{h_ft['ball_poss'][1]}%", "Away (at A)": f"{a_ft['ball_poss'][2]}%"},
+        {"Metric": "Dangerous Attacks / gm", "Home (at H)": f"{h_da_pg}", "Away (at A)": f"{a_da_pg}"},
+        {"Metric": "Shots / SOT per game", "Home (at H)": f"{h_sh_pg} / {h_sot_pg}", "Away (at A)": f"{a_sh_pg} / {a_sot_pg}"},
+        {"Metric": "Clean Sheets / Scored In", "Home (at H)": f"{h_ft['ch'][1]}/{h_pl} | {h_ft['sn'][1]}/{h_pl}", "Away (at A)": f"{a_ft['ch'][2]}/{a_pl} | {a_ft['sn'][2]}/{a_pl}"},
+        {"Metric": "Under 2.5 / BTTS Yes", "Home (at H)": f"{h_u25_pct}% / {h_btts_pct}%", "Away (at A)": f"{a_u25_pct}% / {a_btts_pct}%"},
+        {"Metric": "1st Goal Min (For / Ag)", "Home (at H)": f"{h_ft['1st_goal_scr_min'][1]}' / {h_ft['1st_goal_cnd_min'][1]}'", "Away (at A)": f"{a_ft['1st_goal_scr_min'][2]}' / {a_ft['1st_goal_cnd_min'][2]}'"},
+        {"Metric": "Corners / Yellows pg", "Home (at H)": f"{h_crn_pg} / {h_yc_pg}", "Away (at A)": f"{a_crn_pg} / {a_yc_pg}"},
+    ]
+
+    flags: list[str] = []
+    suggested: list[str] = []
+    warnings: list[str] = []
+
+    if a_da_pg - h_da_pg >= 12.0:
+        flags.append(f"AWAY_TERRITORIAL_EDGE ({a_da_pg} vs {h_da_pg} dan. att/gm)")
+        suggested.extend(["AWAY_WIN", "X2"])
+    elif h_da_pg - a_da_pg >= 12.0:
+        flags.append(f"HOME_TERRITORIAL_EDGE ({h_da_pg} vs {a_da_pg} dan. att/gm)")
+        suggested.extend(["HOME_WIN", "1X"])
+
+    if h_ht2["cnd"][1] >= 2 * max(1, h_ht1["cnd"][1]):
+        flags.append(f"HOME_2H_COLLAPSE (HT1 GA={h_ht1['cnd'][1]} → HT2 GA={h_ht2['cnd'][1]})")
+        suggested.append("2H_AWAY_GOAL")
+    if a_ht2["cnd"][2] >= 2 * max(1, a_ht1["cnd"][2]):
+        flags.append(f"AWAY_2H_COLLAPSE (HT1 GA={a_ht1['cnd'][2]} → HT2 GA={a_ht2['cnd'][2]})")
+        suggested.append("2H_HOME_GOAL")
+
+    if (h_ht1["cnd"][1] + a_ht1["cnd"][2]) <= 4:
+        flags.append("LOW_EVENT_HT1")
+        suggested.append("HT_UNDER_1_5")
+
+    if h_u25_pct >= 65 and a_u25_pct >= 50:
+        flags.append(f"UNDER_LEAN ({h_u25_pct}% H / {a_u25_pct}% A)")
+        suggested.append("UNDER_2_5")
+
+    if h_yc_pg + a_yc_pg >= 4.0:
+        warnings.append(f"High card tempo ({h_yc_pg + a_yc_pg:.1f} yellows/gm combined)")
+
+    # Build Forebet market edge table
+    mkts = rich.get("markets", {})
+    market_rows: list[dict[str, Any]] = []
+
+    def _add_mkt(name: str, labels: list[str], probs: list[str], odds: list[str]) -> None:
+        num_probs = [float(p) for p in probs if p.replace(".", "", 1).isdigit()]
+        num_odds = [float(o) for o in odds if o.replace(".", "", 1).isdigit()]
+        for i, lbl in enumerate(labels):
+            p = num_probs[i] / 100.0 if i < len(num_probs) else None
+            o = num_odds[i] if i < len(num_odds) else None
+            edge = round((p - 1.0 / o) * 100, 1) if (p is not None and o and o > 1.0) else None
+            market_rows.append({
+                "Market": name,
+                "Pick": lbl,
+                "Forebet %": f"{p * 100:.0f}%" if p is not None else "—",
+                "Odds": f"{o:.2f}" if o is not None else "—",
+                "Raw Edge": f"{edge:+.1f}%" if edge is not None else "—",
+            })
+
+    if "m1x2" in mkts:
+        _add_mkt("1X2", ["1 (Home)", "X (Draw)", "2 (Away)"], mkts["m1x2"].get("probs", []), mkts["m1x2"].get("odds", []))
+    if "uo" in mkts:
+        _add_mkt("O/U 2.5", ["Under 2.5", "Over 2.5"], mkts["uo"].get("probs", []), mkts["uo"].get("odds", []))
+    if "bts" in mkts:
+        _add_mkt("BTTS", ["BTTS No", "BTTS Yes"], mkts["bts"].get("probs", []), mkts["bts"].get("odds", []))
+
+    return {
+        "flags": flags,
+        "suggested_markets": list(dict.fromkeys(suggested)),
+        "warnings": warnings,
+        "comparison": comparison,
+        "markets": market_rows,
+    }

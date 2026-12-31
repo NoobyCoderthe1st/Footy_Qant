@@ -1,4 +1,8 @@
 import re
+import json
+import re
+
+from typing import Any
 from dataclasses import dataclass
 from typing import Optional
 
@@ -100,6 +104,58 @@ def parse_forebet_match_html(html: str) -> tuple[ForebetTeamStats, ForebetTeamSt
 
     return home, away
 
+
+import json
+import re
+from typing import Any
+
+
+def parse_forebet_rich_html(html: str) -> dict[str, Any]:
+    """
+    Extracts the embedded `get_ovd()` JSON payloads (home & away) plus
+    Forebet's multi-market probability tables from a saved match HTML page.
+    """
+    result: dict[str, Any] = {"home": {}, "away": {}, "markets": {}}
+
+    # 1. Extract get_ovd('h') and get_ovd('a') JSON objects
+    ovd_matches = re.findall(r"return\s+(\{\"all\":\{.*?\}\});", html, flags=re.S)
+    if len(ovd_matches) >= 2:
+        try:
+            result["home"] = json.loads(ovd_matches[0]).get("all", {})
+            result["away"] = json.loads(ovd_matches[1]).get("all", {})
+        except json.JSONDecodeError:
+            pass
+
+    # 2. Extract multi-market probs & odds from Forebet's hidden prediction tables
+    from bs4 import BeautifulSoup
+    soup = BeautifulSoup(html, "html.parser")
+
+    def _table_fprc(table_id: str) -> list[str]:
+        tbl = soup.select_one(f"#{table_id}")
+        if not tbl:
+            return []
+        return [el.get_text(" ", strip=True) for el in tbl.select(".fprc span")]
+
+    def _table_odds(table_id: str) -> list[str]:
+        tbl = soup.select_one(f"#{table_id}")
+        if not tbl:
+            return []
+        return [
+            el.get_text(" ", strip=True)
+            for el in tbl.select(".haodd span")
+            if el.get_text(" ", strip=True) not in ("", "no", "-")
+        ]
+
+    for tid in ("m1x2_table", "uo_table", "ht_table", "bts_table", "dbc_table", "ah_table"):
+        probs = _table_fprc(tid)
+        odds = _table_odds(tid)
+        if probs or odds:
+            result["markets"][tid.replace("_table", "")] = {
+                "probs": probs,
+                "odds": odds,
+            }
+
+    return result
 
 @dataclass
 class ForebetRow:
