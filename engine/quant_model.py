@@ -948,3 +948,80 @@ def build_5x_verdict_slip(
         analyses=analyses,
         excluded_reasons=excluded_reasons,
     )
+
+
+def classify_low_block_profile(
+    possession_pct: Optional[float],
+    gf_per_game: Optional[float],
+    ga_per_game: Optional[float],
+) -> str:
+    """
+    Classifies a team's tactical profile using possession and scoring/conceding rates:
+      - 'PROACTIVE': possession >= 48% and GF/gm >= 1.50
+      - 'FAILED_LOW_BLOCK': possession < 43% and GA/gm >= 1.50 (sieve / fade target)
+      - 'EFFECTIVE_LOW_BLOCK': possession < 43%, GF/gm < 1.40, and GA/gm < 1.30
+      - 'NEUTRAL': everything in between or missing data
+    """
+    if gf_per_game is None or ga_per_game is None:
+        return "NEUTRAL"
+
+    if possession_pct is not None:
+        if possession_pct >= 48.0 and gf_per_game >= 1.50:
+            return "PROACTIVE"
+        if possession_pct < 43.0 and ga_per_game >= 1.50:
+            return "FAILED_LOW_BLOCK"
+        if possession_pct < 43.0 and gf_per_game < 1.40 and ga_per_game < 1.30:
+            return "EFFECTIVE_LOW_BLOCK"
+        return "NEUTRAL"
+
+    # Fallback when possession % is unavailable (pure GF/GA proxy)
+    if gf_per_game >= 1.50 and ga_per_game <= 1.35:
+        return "PROACTIVE"
+    if gf_per_game < 1.10 and ga_per_game >= 1.50:
+        return "FAILED_LOW_BLOCK"
+    if gf_per_game < 1.40 and ga_per_game < 1.30:
+        return "EFFECTIVE_LOW_BLOCK"
+    return "NEUTRAL"
+
+
+def evaluate_tactical_matchup(
+    home_profile: str,
+    away_profile: str,
+    away_ga_per_game: Optional[float] = None,
+    away_gf_per_game: Optional[float] = None,
+) -> dict[str, Any]:
+    """Maps (home_profile, away_profile) to allowed markets and fade warnings."""
+    if home_profile == "PROACTIVE" and away_profile == "FAILED_LOW_BLOCK":
+        return {
+            "script": "HOME_SIEGE",
+            "allowed_markets": ["HOME_WIN", "1X", "HOME_1UP", "OVER_1_5"],
+            "avoid_markets": ["BTTS_YES", "OVER_2_5"] if (away_gf_per_game or 0.0) < 0.9 else [],
+            "note": "Proactive home side vs failed low-block visitor.",
+        }
+
+    if (
+        home_profile == "PROACTIVE"
+        and away_profile == "NEUTRAL"
+        and (away_ga_per_game or 0.0) >= 1.50
+    ):
+        return {
+            "script": "HOME_PRESSURE_VS_LEAKY_MIDBLOCK",
+            "allowed_markets": ["HOME_WIN", "1X", "OVER_1_5"],
+            "avoid_markets": ["BTTS_YES"] if (away_gf_per_game or 0.0) < 0.9 else [],
+            "note": "Proactive home side vs leaky visitor (possession >= 43%).",
+        }
+
+    if home_profile == "PROACTIVE" and away_profile == "EFFECTIVE_LOW_BLOCK":
+        return {
+            "script": "STALEMATE_RISK",
+            "allowed_markets": ["UNDER_2_5", "1X"],
+            "avoid_markets": ["HOME_WIN", "OVER_2_5", "BTTS_YES"],
+            "note": "Visitor holds an effective low block; watch for 0-0 / 1-0 grind.",
+        }
+
+    return {
+        "script": "NO_EDGE",
+        "allowed_markets": [],
+        "avoid_markets": [],
+        "note": "No strong tactical mismatch detected.",
+    }

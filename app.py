@@ -1,23 +1,24 @@
 import json
 import os
+import pandas as pd
+import streamlit as st
+
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal, Optional
-
+from engine.rollover_screener import build_rollover_slate, select_best_rollover_slip
 from booker.client import create_booking_code, fetch_booking_code, fetch_match_quotes
 from engine.slip_auditor import (
     AuditedLeg as SlipAuditedLeg,
+    run_gemini_slip_audit,
     trim_slip_to_target_odds,
 )
-import streamlit as st
 from dotenv import load_dotenv
-
 from engine.pipeline import enrich_fixture, is_duplicate_fixture
 from engine.weekend_scanner import scan_weekend_slate
 from data.fotmob_xg_client import FotMobXGClient
 from engine.match_analyzer import analyze_any_match, parse_match_query
 from engine.mega_slip_builder import build_mega_slip
-from engine.weekend_scanner import scan_weekend_slate
 from engine.backtester import graded_rows_to_csv, run_walk_forward_backtest
 from booker.odds_auditor import AuditedLeg, run_hostile_audit
 from booker.sportradar_client import SportradarGismoClient, resolve_event_id
@@ -62,6 +63,11 @@ from engine.post_mortem import (
     score_slip,
     settle_pending_snapshots,
 )
+from data.forebet_client import parse_forebet_match_html
+from engine.quant_model import classify_low_block_profile, evaluate_tactical_matchup
+from engine.rollover_screener import build_rollover_slate
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def _load_daily_fixture_labels(date_str: str) -> list[str]:
     """Fetches and deduplicates fixture labels for live typeahead search."""
@@ -603,6 +609,7 @@ with st.sidebar:
     tab_analyze,
     tab_mega,
     tab_auditor,
+    tab_rollover,
 ) = st.tabs(
     [
         "Auto-Scout Pipeline",
@@ -613,6 +620,7 @@ with st.sidebar:
         "Match Analyzer",
         "Weekend Mega-Slip",
         "Slip Auditor & Trimmer",
+        "Rollover Builder",
     ]
 )
 
@@ -1859,25 +1867,23 @@ with tab_auditor:
 
                     if avail_client is not None:
                         try:
-                            meta = avail_client.resolve_match_url(
-                                Fixture(
-                                    fixture_id=f"sa_{idx}",
-                                    home={"name": home},
-                                    away={"name": away},
-                                    league="",
-                                    league_tier=1,
-                                    kickoff=datetime.now(timezone.utc),
-                                ),
-                                today_str,
+                            fx_stub = Fixture(
+                                fixture_id=f"sa_{idx}",
+                                home={"name": home},
+                                away={"name": away},
+                                league="",
+                                league_tier=1,
+                                kickoff=datetime.now(timezone.utc),
                             )
-                            if meta:
-                                verified_stats = (
-                                    f"Matched on FotMob ({meta.get('home')} vs {meta.get('away')})"
-                                )
+                            fm_res = avail_client.fetch_fixture_lineup(fx_stub, today_str)
+                            if fm_res is not None:
+                                verified_stats = f"FotMob matched | Lineups: {fm_res.home_status}/{fm_res.away_status}"
+                                h_out = ", ".join(f"{p.name} ({p.status})" for p in fm_res.home_absences) or "None"
+                                a_out = ", ".join(f"{p.name} ({p.status})" for p in fm_res.away_absences) or "None"
+                                verified_news = f"H out: {h_out} | A out: {a_out}"
                         except Exception:
                             pass
 
-                    # Optional hook for Gemini structured audit here if sa_use_gemini is checked
 
                     audited_legs.append(
                         SlipAuditedLeg(
@@ -1908,6 +1914,15 @@ with tab_auditor:
                     )
 
                 progress.empty()
+
+                if sa_use_gemini and audited_legs:
+                    with st.spinner(
+                        f"Running Gemini AI risk audit on {len(audited_legs)} legs in batches of 10..."
+                    ):
+                        audited_legs, ai_warns = run_gemini_slip_audit(audited_legs, batch_size=10)
+                    for w in ai_warns:
+                        st.warning(w)
+
                 trim_res = trim_slip_to_target_odds(
                     audited_legs,
                     min_odds=float(sa_min),
@@ -1993,3 +2008,178 @@ with tab_auditor:
                     st.markdown(f"- **Verified Stats:** {leg.verified_stats}")
                     st.markdown(f"- **Verified Team News:** {leg.verified_team_news}")
                     st.markdown(f"- **Verdict:** {leg.verdict} — {leg.reason}")
+
+
+# --- TAB 9: ROLLOVER BUILDER (FOREBET BENCHMARKS + TACTICAL HTML CHECK) ---
+with tab_rollover:
+    st.subheader("Daily Rollover Builder (₦1k → ₦300k Compounding)")
+    st.caption(
+        "Screens your cached SQLite forebet_benchmarks table (zero live scraping), filters out "
+        "noisy leagues by historical Brier score, auto-selects the best ~2.15x combo, "
+        "books it on Football.com, and lets you upload saved Forebet match HTML files for "
+        "Cloudflare-safe Low-Block / Proactive tactical checks."
+    )
+
+    # Compact compounding target strip
+    rc1, rc2, rc3 = st.columns(3)
+    start_bankroll = rc1.number_input("Start Bankroll (₦)", min_value=100.0, value=1000.0, step=500.0, key="rb_start")
+    target_mult = rc2.number_input("Target Odds / Step", min_value=1.2, max_value=10.0, value=2.15, step=0.05, key="rb_mult")
+    current_step = rc3.number_input("Current Step #", min_value=1, max_value=20, value=1, step=1, key="rb_step")
+    step_in = start_bankroll * (target_mult ** (current_step - 1))
+    step_out = step_in * target_mult
+    st.info(f"Step {current_step}: **₦{step_in:,.0f}** × {target_mult:.2f}x → **₦{step_out:,.0f}**")
+
+    st.divider()
+    f1, f2, f3 = st.columns(3)
+    rb_date = f1.date_input("Slate Date", value=date.today(), key="rb_date").isoformat()
+    rb_min_prob = f2.slider("Min Forebet 1X2 Prob", 0.45, 0.75, 0.55, 0.01, key="rb_min_prob")
+    rb_max_brier = f3.slider("Max League Brier (Noise Filter)", 0.50, 0.70, 0.64, 0.01, key="rb_max_brier")
+
+    if st.button(f"Sync {rb_date} Forebet Slate into DB", key="rb_sync_btn"):
+        with st.spinner(f"Fetching Forebet JSON for {rb_date}..."):
+            try:
+                from data.forebet_client import fetch_forebet_all
+                from data.storage import save_forebet_rows
+
+                rows = fetch_forebet_all(rb_date)
+                n = save_forebet_rows(rows, rb_date)
+                st.success(f"Saved {n} Forebet rows for {rb_date}.")
+                st.rerun()
+            except Exception as exc:
+                st.error(f"Sync failed (Cloudflare/network): {exc}")
+                
+    cands = build_rollover_slate(
+        rb_date,
+        min_prob=rb_min_prob,
+        max_league_brier=rb_max_brier,
+    )
+    if cands:
+        st.dataframe(
+            pd.DataFrame(
+                [
+                    {
+                        "League": c.league_tag,
+                        "Match": f"{c.home} vs {c.away}",
+                        "Kickoff": c.kickoff_raw,
+                        "Pick": c.pick,
+                        "Prob": f"{c.model_prob * 100:.1f}%",
+                        "Odds": c.implied_odds if c.implied_odds is not None else "—",
+                        "Edge": f"{c.market_edge * 100:+.1f}%" if c.market_edge is not None else "n/a",
+                        "Lg Brier": c.league_brier if c.league_brier is not None else "—",
+                    }
+                    for c in cands
+                ]
+            ),
+            use_container_width=True,
+            hide_index=True,
+        )
+
+        # Auto-select the best ~target_mult combo + Football.com booking button
+        best_legs, best_odds = select_best_rollover_slip(
+            cands,
+            target_odds=float(target_mult),
+            min_odds=max(1.5, float(target_mult) - 0.30),
+            max_odds=float(target_mult) + 0.50,
+            max_legs=3,
+        )
+        st.divider()
+        st.subheader(f"Recommended Slip for Step {current_step} (~{target_mult:.2f}x Target)")
+
+        if best_legs:
+            st.success(
+                f"Auto-selected **{len(best_legs)} leg(s)** → Combined Forebet Odds: **{best_odds:.2f}x**"
+            )
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "Match": f"{c.home} vs {c.away}",
+                            "Pick": c.pick,
+                            "Prob": f"{c.model_prob * 100:.1f}%",
+                            "Odds": c.implied_odds,
+                            "Edge": f"{c.market_edge * 100:+.1f}%" if c.market_edge is not None else "n/a",
+                        }
+                        for c in best_legs
+                    ]
+                ),
+                use_container_width=True,
+                hide_index=True,
+            )
+
+            if st.button(
+                f"Book Recommended {len(best_legs)}-Leg Slip on Football.com",
+                type="primary",
+                key="rb_book_btn",
+            ):
+                with st.spinner("Resolving live Football.com quotes & generating booking code..."):
+                    payloads = []
+                    missing = []
+                    pick_aliases = {"1": {"1", "HOME"}, "X": {"X", "DRAW"}, "2": {"2", "AWAY"}}
+                    for leg in best_legs:
+                        try:
+                            quotes = fetch_match_quotes(leg.home, leg.away)
+                            valid_outcomes = pick_aliases.get(leg.pick.upper(), {leg.pick.upper()})
+                            match_q = next(
+                                (
+                                    q for q in quotes
+                                    if q.get("market") == "1X2"
+                                    and str(q.get("outcome", "")).upper() in valid_outcomes
+                                    and q.get("order_payload")
+                                ),
+                                None,
+                            )
+                            if match_q:
+                                payloads.append(match_q["order_payload"])
+                            else:
+                                missing.append(f"{leg.home} vs {leg.away} ({leg.pick})")
+                        except Exception as exc:
+                            missing.append(f"{leg.home} vs {leg.away} ({exc})")
+
+                    if missing:
+                        st.warning("Unmatched / unlisted on Football.com: " + " | ".join(missing))
+
+                    if payloads:
+                        try:
+                            code = create_booking_code(payloads)
+                            st.session_state["rb_booking_code"] = code
+                        except Exception as exc:
+                            st.error(f"Booking failed: {exc}")
+
+            if st.session_state.get("rb_booking_code"):
+                st.success(f"Football.com Booking Code: **{st.session_state['rb_booking_code']}**")
+        else:
+            st.info("No 1–3 leg combination landed inside the target odds range. Widen Min Prob or Target Odds.")
+    else:
+        st.info(f"No cached Forebet benchmarks found for {rb_date}. Backfill or upload a match HTML below.")
+
+    st.divider()
+    st.subheader("Tactical Check (Cloudflare-Safe HTML Upload)")
+    uploaded_html = st.file_uploader(
+        "Drop a saved Forebet match .html file (e.g. forebet_sample.html)",
+        type=["html", "htm"],
+        key="rb_html_upload",
+    )
+    if uploaded_html is not None:
+        html_text = uploaded_html.read().decode("utf-8", errors="ignore")
+        home_st, away_st = parse_forebet_match_html(html_text)
+        h_prof = classify_low_block_profile(home_st.possession_pct, home_st.gf_per_game, home_st.ga_per_game)
+        a_prof = classify_low_block_profile(away_st.possession_pct, away_st.gf_per_game, away_st.ga_per_game)
+        verdict = evaluate_tactical_matchup(h_prof, a_prof, away_st.ga_per_game, away_st.gf_per_game)
+
+        m1, m2 = st.columns(2)
+        m1.metric(
+            "Home Profile",
+            h_prof,
+            f"GF {home_st.gf_per_game} | GA {home_st.ga_per_game} | Poss {home_st.possession_pct}%",
+        )
+        m2.metric(
+            "Away Profile",
+            a_prof,
+            f"GF {away_st.gf_per_game} | GA {away_st.ga_per_game} | Poss {away_st.possession_pct}%",
+        )
+        st.success(
+            f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
+            f"{verdict['note']}"
+        )
+        if verdict["avoid_markets"]:
+            st.warning(f"Avoid: {', '.join(verdict['avoid_markets'])}")

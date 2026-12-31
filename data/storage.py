@@ -238,6 +238,34 @@ def init_db(db_path: Optional[Path] = None, auto_migrate: bool = True) -> Path:
                     away_xg REAL,
                     source TEXT DEFAULT 'fd_v4'
                     );
+
+                CREATE TABLE IF NOT EXISTS forebet_benchmarks (
+                    match_id TEXT PRIMARY KEY,
+                    match_date TEXT NOT NULL,
+                    kickoff_raw TEXT,
+                    league_tag TEXT,
+                    home TEXT NOT NULL,
+                    away TEXT NOT NULL,
+                    match_key TEXT NOT NULL,
+                    prob_1 REAL,
+                    prob_x REAL,
+                    prob_2 REAL,
+                    odds_1 REAL,
+                    odds_x REAL,
+                    odds_2 REAL,
+                    predicted_pick TEXT,
+                    predicted_score TEXT,
+                    avg_goals REAL,
+                    actual_score TEXT,
+                    ht_score TEXT,
+                    match_url TEXT,
+                    fetched_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_forebet_date
+                    ON forebet_benchmarks (match_date);
+                CREATE INDEX IF NOT EXISTS idx_forebet_match_key
+                    ON forebet_benchmarks (match_key);
                 """
             )
             
@@ -839,6 +867,96 @@ def load_historical_results(
                 "SELECT * FROM historical_results ORDER BY kickoff DESC LIMIT ?",
                 (limit,),
             ).fetchall()
+    return [dict(r) for r in rows]
+
+
+def save_forebet_rows(
+    rows: list[Any],
+    match_date: str,
+    db_path: Optional[Path] = None,
+) -> int:
+    """Upserts Forebet benchmark rows into SQLite. Returns count written."""
+    if not rows:
+        return 0
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    now_iso = _now_iso()
+    written = 0
+
+    with closing(_connect(target)) as conn:
+        with conn:
+            for r in rows:
+                match_id = str(getattr(r, "match_id", "") or "").strip()
+                if not match_id:
+                    continue
+                home = str(r.home)
+                away = str(r.away)
+                m_key = build_match_key(home, away, match_date)
+                conn.execute(
+                    """
+                    INSERT INTO forebet_benchmarks (
+                        match_id, match_date, kickoff_raw, league_tag, home, away, match_key,
+                        prob_1, prob_x, prob_2, odds_1, odds_x, odds_2,
+                        predicted_pick, predicted_score, avg_goals,
+                        actual_score, ht_score, match_url, fetched_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(match_id) DO UPDATE SET
+                        actual_score = COALESCE(NULLIF(excluded.actual_score, ''), forebet_benchmarks.actual_score),
+                        ht_score = COALESCE(NULLIF(excluded.ht_score, ''), forebet_benchmarks.ht_score),
+                        odds_1 = COALESCE(excluded.odds_1, forebet_benchmarks.odds_1),
+                        odds_x = COALESCE(excluded.odds_x, forebet_benchmarks.odds_x),
+                        odds_2 = COALESCE(excluded.odds_2, forebet_benchmarks.odds_2),
+                        fetched_at = excluded.fetched_at
+                    """,
+                    (
+                        match_id,
+                        match_date,
+                        getattr(r, "kickoff_raw", ""),
+                        getattr(r, "league_tag", ""),
+                        home,
+                        away,
+                        m_key,
+                        getattr(r, "prob_1", None),
+                        getattr(r, "prob_x", None),
+                        getattr(r, "prob_2", None),
+                        getattr(r, "odds_1", None),
+                        getattr(r, "odds_x", None),
+                        getattr(r, "odds_2", None),
+                        getattr(r, "predicted_pick", ""),
+                        getattr(r, "predicted_score", ""),
+                        getattr(r, "avg_goals", None),
+                        getattr(r, "actual_score", ""),
+                        getattr(r, "ht_score", ""),
+                        getattr(r, "match_url", ""),
+                        now_iso,
+                    ),
+                )
+                written += 1
+    return written
+
+
+def load_forebet_benchmarks(
+    match_date: Optional[str] = None,
+    league_tag: Optional[str] = None,
+    limit: int = 500,
+    db_path: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    clauses: list[str] = []
+    params: list[Any] = []
+    if match_date:
+        clauses.append("match_date = ?")
+        params.append(match_date)
+    if league_tag:
+        clauses.append("lower(league_tag) = lower(?)")
+        params.append(league_tag)
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, int(limit)))
+
+    with closing(_connect(target)) as conn:
+        rows = conn.execute(
+            f"SELECT * FROM forebet_benchmarks {where_sql} ORDER BY match_date DESC, fetched_at DESC LIMIT ?",
+            tuple(params),
+        ).fetchall()
     return [dict(r) for r in rows]
 
 
