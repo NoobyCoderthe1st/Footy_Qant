@@ -88,3 +88,35 @@ def test_select_best_rollover_slip_empty_when_unpriced():
     legs, total_odds = select_best_rollover_slip(cands, target_odds=2.15)
     assert legs == []
     assert total_odds == 1.0
+
+
+def test_cached_forebet_stats_hits_cache_and_clears(monkeypatch):
+    from types import SimpleNamespace
+    import engine.rollover_screener as rs
+
+    rs.clear_forebet_stats_cache()
+    calls = {"eval": 0, "load": 0}
+
+    def fake_eval(limit=25000):
+        calls["eval"] += 1
+        return SimpleNamespace(by_league=[])
+
+    def fake_load(limit=25000):
+        calls["load"] += 1
+        return []
+
+    monkeypatch.setattr(rs, "evaluate_forebet_benchmarks", fake_eval)
+    monkeypatch.setattr(rs, "load_forebet_benchmarks", fake_load)
+
+    # First call populates the cache
+    rs._cached_forebet_stats("2026-12-31")
+    assert calls == {"eval": 1, "load": 1}
+
+    # Second call for the same date should hit the cache (no extra DB calls)
+    rs._cached_forebet_stats("2026-12-31")
+    assert calls == {"eval": 1, "load": 1}
+
+    # Clearing the cache should force a fresh read on the next call
+    rs.clear_forebet_stats_cache()
+    rs._cached_forebet_stats("2026-12-31")
+    assert calls == {"eval": 2, "load": 2}
