@@ -2265,6 +2265,22 @@ with tab_rollover:
         rich = parse_forebet_rich_html(html_text)
         sig = evaluate_rich_forebet_signals(rich)
 
+        brief = build_analyst_brief(rich, h_prof, a_prof, verdict, sig)
+        if brief["action"] == "PLAY":
+            st.success(f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}")
+        elif brief["action"] == "LEAN":
+            st.info(f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}")
+        else:
+            st.warning(f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}")
+
+        st.markdown("**Analyst Read:**")
+        for line in brief["tactical_story"]:
+            st.markdown(f"- {line}")
+        if brief["avoid"]:
+            st.markdown(f"- **Avoid:** {', '.join(brief['avoid'])}")
+        if brief["red_flags"]:
+            st.caption("⚠ " + " | ".join(brief["red_flags"]))
+            
         if sig["flags"]:
             st.info("**Rich Signals:** " + " | ".join(sig["flags"]))
         if sig["suggested_markets"]:
