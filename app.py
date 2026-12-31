@@ -2110,7 +2110,7 @@ with tab_rollover:
         value=False,
         key="rb_known_only",
     )
-    
+
     if st.button(f"Sync {rb_date} Forebet Slate into DB", key="rb_sync_btn"):
         with st.spinner(f"Fetching Forebet JSON for {rb_date}..."):
             try:
@@ -2151,8 +2151,9 @@ with tab_rollover:
         )
 
         # Auto-select the best ~target_mult combo + Football.com booking button
+        proven_cands = [c for c in cands if c.league_brier is not None]
         best_legs, best_odds = select_best_rollover_slip(
-            cands,
+            proven_cands,
             target_odds=float(target_mult),
             min_odds=max(1.5, float(target_mult) - 0.30),
             max_odds=float(target_mult) + 0.50,
