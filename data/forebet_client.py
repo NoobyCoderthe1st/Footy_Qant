@@ -15,8 +15,178 @@ from dataclasses import dataclass
 from typing import Optional
 import re
 from bs4 import BeautifulSoup
+from datetime import date, timedelta
 
 
+@dataclass(frozen=True)
+class ForebetOURow:
+    match_id: str
+    match_date: str
+    league_tag: str
+    home: str
+    away: str
+    kickoff_raw: str
+    prob_under_25: float
+    prob_over_25: float
+    pred: str              # "Under" or "Over"
+    avg_goals: Optional[float]
+    odds: Optional[float]  # Coef. for the predicted side
+    ft_score: Optional[str]
+
+
+@dataclass(frozen=True)
+class ForebetOURow:
+    match_id: str
+    match_date: str
+    league_tag: str
+    home: str
+    away: str
+    kickoff_raw: str
+    prob_under_25: float
+    prob_over_25: float
+    pred: str                      # "Under" or "Over"
+    avg_goals: Optional[float]
+    odds: Optional[float]          # Coef. for predicted side
+    odds_under_25: Optional[float] # Under 2.5 odds (from haodd)
+    odds_over_25: Optional[float]  # Over 2.5 odds (from haodd)
+    ft_score: Optional[str]
+
+
+def parse_forebet_ou_html(html: str, match_date: str) -> list[ForebetOURow]:
+    """Parses Forebet's Under/Over 2.5 predictions HTML table."""
+    soup = BeautifulSoup(html, "html.parser")
+    rows: list[ForebetOURow] = []
+
+    for rcnt in soup.select("div.rcnt"):
+        # 1. League tag & match_id from shortagDiv img onclick="getstag(this,2478468,...)"
+        match_id = ""
+        league_tag = ""
+        img = rcnt.select_one("div.shortagDiv img")
+        if img and img.get("onclick"):
+            m = re.search(r"getstag\([^,]+,\s*(\d+)", str(img["onclick"]))
+            if m:
+                match_id = m.group(1)
+        st_span = rcnt.select_one("div.shortagDiv span.shortTag")
+        if st_span:
+            league_tag = st_span.get_text(strip=True)
+
+        # 2. Teams & kickoff
+        home_el = rcnt.select_one("span.homeTeam")
+        away_el = rcnt.select_one("span.awayTeam")
+        if not home_el or not away_el:
+            continue
+        home = home_el.get_text(strip=True)
+        away = away_el.get_text(strip=True)
+        ko_el = rcnt.select_one("span.date_bah")
+        kickoff_raw = ko_el.get_text(strip=True) if ko_el else match_date
+
+        # 3. Under / Over 2.5 probabilities
+        fprc = rcnt.select_one("div.fprc")
+        if not fprc:
+            continue
+        spans = [
+            s.get_text(strip=True)
+            for s in fprc.find_all("span")
+            if s.get_text(strip=True).isdigit()
+        ]
+        if len(spans) < 2:
+            continue
+        p_under = float(spans[0]) / 100.0
+        p_over = float(spans[1]) / 100.0
+
+        # 4. Predicted pick ("Under" / "Over")
+        pred_el = rcnt.select_one("div.predict span.forepr")
+        raw_pred = pred_el.get_text(strip=True) if pred_el else ""
+        m_pred = re.search(r"(Over|Under)", raw_pred, re.I)
+        if m_pred:
+            pred = m_pred.group(1).capitalize()
+        else:
+            pred = "Under" if p_under >= p_over else "Over"
+
+        # 5. Avg goals
+        avg_el = rcnt.select_one("div.avg_sc")
+        avg_goals = None
+        if avg_el:
+            try:
+                avg_goals = float(avg_el.get_text(strip=True))
+            except ValueError:
+                pass
+
+        # 6. Coef. (predicted side odds + hidden Under/Over pair)
+        odds = None
+        odds_under_25 = None
+        odds_over_25 = None
+        prmod = rcnt.select_one("div.prmod")
+        if prmod:
+            lscr = prmod.select_one("span.lscrsp")
+            if lscr:
+                txt = lscr.get_text(strip=True)
+                if txt not in ("", "-"):
+                    try:
+                        odds = float(txt)
+                    except ValueError:
+                        pass
+            ha_spans = [
+                s.get_text(strip=True)
+                for s in prmod.select("div.haodd span")
+                if s.get_text(strip=True) not in ("", "-")
+            ]
+            if len(ha_spans) >= 2:
+                try:
+                    odds_under_25 = float(ha_spans[0])
+                    odds_over_25 = float(ha_spans[1])
+                except ValueError:
+                    pass
+
+        # 7. Full-time score (if settled)
+        score_el = rcnt.select_one("div.lscr_td b, div.lscr_td")
+        ft_score = None
+        if score_el:
+            m_sc = re.search(r"(\d+\s*-\s*\d+)", score_el.get_text(" ", strip=True))
+            if m_sc:
+                ft_score = m_sc.group(1).replace(" ", "")
+
+        if not match_id:
+            match_id = f"ou:{match_date}:{home.lower()}:{away.lower()}"
+
+        rows.append(
+            ForebetOURow(
+                match_id=match_id,
+                match_date=match_date,
+                league_tag=league_tag,
+                home=home,
+                away=away,
+                kickoff_raw=kickoff_raw,
+                prob_under_25=p_under,
+                prob_over_25=p_over,
+                pred=pred,
+                avg_goals=avg_goals,
+                odds=odds,
+                odds_under_25=odds_under_25,
+                odds_over_25=odds_over_25,
+                ft_score=ft_score,
+            )
+        )
+    return rows
+
+
+def fetch_forebet_ou(match_date: str) -> list[ForebetOURow]:
+    """Fetches and parses Forebet Under/Over 2.5 predictions for a date (YYYY-MM-DD)."""
+    from curl_cffi import requests
+
+    today = date.today()
+    target = date.fromisoformat(match_date)
+    if target == today:
+        slug = "today"
+    elif target == today + timedelta(days=1):
+        slug = "tomorrow"
+    else:
+        slug = match_date
+
+    url = f"https://www.forebet.com/en/football-tips-and-predictions-for-{slug}/predictions-under-over-goals"
+    r = requests.get(url, impersonate="chrome", timeout=20)
+    r.raise_for_status()
+    return parse_forebet_ou_html(r.text, match_date)
 @dataclass
 class ForebetTeamStats:
     played: Optional[int] = None

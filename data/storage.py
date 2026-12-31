@@ -1027,3 +1027,103 @@ def export_db_snapshot_json(db_path: Optional[Path] = None) -> str:
         },
         indent=2,
     )
+
+
+def _ensure_forebet_ou_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS forebet_ou_benchmarks (
+            match_id TEXT NOT NULL,
+            match_date TEXT NOT NULL,
+            league_tag TEXT,
+            home TEXT,
+            away TEXT,
+            kickoff_raw TEXT,
+            prob_under_25 REAL,
+            prob_over_25 REAL,
+            pred TEXT,
+            avg_goals REAL,
+            odds REAL,
+            odds_under_25 REAL,
+            odds_over_25 REAL,
+            ft_score TEXT,
+            updated_at TEXT DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (match_id, match_date)
+        )
+        """
+    )
+
+
+def save_forebet_ou_rows(
+    rows: list[Any],
+    match_date: str,
+    db_path: Optional[Path] = None,
+) -> int:
+    if not rows:
+        return 0
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    with closing(_connect(target)) as conn:
+        _ensure_forebet_ou_table(conn)
+        with conn:
+            conn.executemany(
+                """
+                INSERT INTO forebet_ou_benchmarks (
+                    match_id, match_date, league_tag, home, away, kickoff_raw,
+                    prob_under_25, prob_over_25, pred, avg_goals,
+                    odds, odds_under_25, odds_over_25, ft_score
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(match_id, match_date) DO UPDATE SET
+                    league_tag=excluded.league_tag,
+                    prob_under_25=excluded.prob_under_25,
+                    prob_over_25=excluded.prob_over_25,
+                    pred=excluded.pred,
+                    avg_goals=excluded.avg_goals,
+                    odds=excluded.odds,
+                    odds_under_25=excluded.odds_under_25,
+                    odds_over_25=excluded.odds_over_25,
+                    ft_score=COALESCE(excluded.ft_score, forebet_ou_benchmarks.ft_score),
+                    updated_at=CURRENT_TIMESTAMP
+                """,
+                [
+                    (
+                        r.match_id,
+                        match_date,
+                        r.league_tag,
+                        r.home,
+                        r.away,
+                        r.kickoff_raw,
+                        r.prob_under_25,
+                        r.prob_over_25,
+                        r.pred,
+                        r.avg_goals,
+                        r.odds,
+                        r.odds_under_25,
+                        r.odds_over_25,
+                        r.ft_score,
+                    )
+                    for r in rows
+                ],
+            )
+    return len(rows)
+
+
+def load_forebet_ou_benchmarks(
+    match_date: Optional[str] = None,
+    limit: int = 25000,
+    db_path: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    target = init_db(db_path, auto_migrate=(db_path is None))
+    with closing(_connect(target)) as conn:
+        _ensure_forebet_ou_table(conn)
+        if match_date:
+            cur = conn.execute(
+                "SELECT * FROM forebet_ou_benchmarks WHERE match_date = ? ORDER BY kickoff_raw LIMIT ?",
+                (match_date, limit),
+            )
+        else:
+            cur = conn.execute(
+                "SELECT * FROM forebet_ou_benchmarks ORDER BY match_date DESC, kickoff_raw LIMIT ?",
+                (limit,),
+            )
+        return [dict(row) for row in cur.fetchall()]
+        
