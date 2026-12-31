@@ -1590,73 +1590,73 @@ with tab_analyze:
 
     st.divider()
     with st.expander("Optional: Forebet Deep Match Analysis (HTML Upload)", expanded=False):
-    st.caption(
-        "Drop a saved Forebet match .html file for Cloudflare-safe venue splits, "
-        "HT1/HT2 collapse flags, Low-Block / Proactive classification, and multi-market edges."
-    )
-    ma_uploaded_html = st.file_uploader(
-        "Drop a saved Forebet match .html file (e.g. gharraf_sample.html)",
-        type=["html", "htm"],
-        key="ma_html_upload",
-    )
-    if ma_uploaded_html is not None:
-        try:
-            from data.forebet_client import parse_forebet_rich_html
-            from engine.quant_model import evaluate_rich_forebet_signals
+        st.caption(
+            "Drop a saved Forebet match .html file for Cloudflare-safe venue splits, "
+            "HT1/HT2 collapse flags, Low-Block / Proactive classification, and multi-market edges."
+        )
+        ma_uploaded_html = st.file_uploader(
+            "Drop a saved Forebet match .html file (e.g. gharraf_sample.html)",
+            type=["html", "htm"],
+            key="ma_html_upload",
+        )
+        if ma_uploaded_html is not None:
+            try:
+                from data.forebet_client import parse_forebet_rich_html
+                from engine.quant_model import evaluate_rich_forebet_signals
 
-            html_text = ma_uploaded_html.read().decode("utf-8", errors="ignore")
-            home_st, away_st = parse_forebet_match_html(html_text)
-            h_prof = classify_low_block_profile(home_st.possession_pct, home_st.gf_per_game, home_st.ga_per_game)
-            a_prof = classify_low_block_profile(away_st.possession_pct, away_st.gf_per_game, away_st.ga_per_game)
-            verdict = evaluate_tactical_matchup(h_prof, a_prof, away_st.ga_per_game, away_st.gf_per_game)
+                html_text = ma_uploaded_html.read().decode("utf-8", errors="ignore")
+                home_st, away_st = parse_forebet_match_html(html_text)
+                h_prof = classify_low_block_profile(home_st.possession_pct, home_st.gf_per_game, home_st.ga_per_game)
+                a_prof = classify_low_block_profile(away_st.possession_pct, away_st.gf_per_game, away_st.ga_per_game)
+                verdict = evaluate_tactical_matchup(h_prof, a_prof, away_st.ga_per_game, away_st.gf_per_game)
 
-            rich = parse_forebet_rich_html(html_text)
-            sig = evaluate_rich_forebet_signals(rich)
+                rich = parse_forebet_rich_html(html_text)
+                sig = evaluate_rich_forebet_signals(rich)
 
-            if sig["flags"]:
-                st.info("**Rich Signals:** " + " | ".join(sig["flags"]))
-            if sig["suggested_markets"]:
-                st.caption("**Extra angles:** " + ", ".join(sig["suggested_markets"]))
-            for w in sig.get("warnings", []):
-                st.warning(w)
+                if sig["flags"]:
+                    st.info("**Rich Signals:** " + " | ".join(sig["flags"]))
+                if sig["suggested_markets"]:
+                    st.caption("**Extra angles:** " + ", ".join(sig["suggested_markets"]))
+                for w in sig.get("warnings", []):
+                    st.warning(w)
 
-            m1, m2 = st.columns(2)
-            m1.metric(
-                "Home Profile",
-                h_prof,
-                f"GF {home_st.gf_per_game} | GA {home_st.ga_per_game} | Poss {home_st.possession_pct}%",
-            )
-            m2.metric(
-                "Away Profile",
-                a_prof,
-                f"GF {away_st.gf_per_game} | GA {away_st.ga_per_game} | Poss {away_st.possession_pct}%",
-            )
-            st.success(
-                f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
-                f"{verdict['note']}"
-            )
-            if verdict["avoid_markets"]:
-                st.warning(f"Avoid: {', '.join(verdict['avoid_markets'])}")
+                m1, m2 = st.columns(2)
+                m1.metric(
+                    "Home Profile",
+                    h_prof,
+                    f"GF {home_st.gf_per_game} | GA {home_st.ga_per_game} | Poss {home_st.possession_pct}%",
+                )
+                m2.metric(
+                    "Away Profile",
+                    a_prof,
+                    f"GF {away_st.gf_per_game} | GA {away_st.ga_per_game} | Poss {away_st.possession_pct}%",
+                )
+                st.success(
+                    f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
+                    f"{verdict['note']}"
+                )
+                if verdict["avoid_markets"]:
+                    st.warning(f"Avoid: {', '.join(verdict['avoid_markets'])}")
 
-            c_cmp, c_mkt = st.columns([1.3, 1.0])
-            with c_cmp:
-                st.markdown("#### Venue-Split Comparison (Home at H vs Away at A)")
-                if sig.get("comparison"):
-                    st.dataframe(
-                        pd.DataFrame(sig["comparison"]),
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-            with c_mkt:
-                st.markdown("#### Forebet Multi-Market Edges")
-                if sig.get("markets"):
-                    st.dataframe(
-                        pd.DataFrame(sig["markets"]),
-                        use_container_width=True,
-                        hide_index=True,
-                    )
-        except Exception as exc:
-            st.error(f"Could not parse uploaded HTML as a Forebet match page: {exc}")
+                c_cmp, c_mkt = st.columns([1.3, 1.0])
+                with c_cmp:
+                    st.markdown("#### Venue-Split Comparison (Home at H vs Away at A)")
+                    if sig.get("comparison"):
+                        st.dataframe(
+                            pd.DataFrame(sig["comparison"]),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+                with c_mkt:
+                    st.markdown("#### Forebet Multi-Market Edges")
+                    if sig.get("markets"):
+                        st.dataframe(
+                            pd.DataFrame(sig["markets"]),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
+            except Exception as exc:
+                st.error(f"Could not parse uploaded HTML as a Forebet match page: {exc}")
 
 
 # --- TAB 7: WEEKEND MEGA-SLIP BUILDER (100x - 1,000x+) ---
