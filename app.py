@@ -1680,66 +1680,126 @@ with tab_analyze:
 with tab_mega:
     st.subheader("Weekend Mega-Slip Builder (100x–1,000x+)")
     st.caption(
-        "Stage 1 scans upcoming fixtures (football-data.org + ESPN) into a cached pool; "
-        "Stage 2 optimizes target odds instantaneously (max 1 leg per match, 50-selection Football.com cap). "
-        "Note: free-tier feeds cover major/listed leagues (~60–150 fixtures), not every global match."
+        "Stage 1 loads upcoming fixtures into a cached pool (either instant SQLite Forebet DB "
+        "or live football-data.org + ESPN scan); Stage 2 optimizes target odds instantaneously "
+        "(max 1 leg per match, 50-selection Football.com cap)."
     )
+
+    mega_source = st.radio(
+        "Pool Source",
+        ["Forebet Cached DB (Instant)", "Live Scan (football-data.org + ESPN)"],
+        horizontal=True,
+        key="mega_pool_source",
+    )
+
     days_to_sat = (5 - date.today().weekday()) % 7
     default_sat = date.today() + timedelta(days=days_to_sat)
 
-    d1, d2, d3, d4 = st.columns([1.1, 1.1, 1.0, 1.0])
-    ms_date1 = d1.date_input("Primary Date (e.g. Saturday)", value=default_sat, key="ms_date1")
-    ms_use_day2 = d2.checkbox("Include 2nd Day (Sunday)", value=True, key="ms_use_day2")
-    ms_date2 = d2.date_input(
-        "2nd Date",
-        value=default_sat + timedelta(days=1),
-        disabled=not ms_use_day2,
-        key="ms_date2",
-    )
-    ms_shortlist = d3.slider("Max Fixtures to Scan", 15, 150, 60, 5, key="ms_shortlist")
-    ms_weight = d4.slider("Model Weight (w)", 0.0, 1.0, 0.30, 0.05, key="ms_weight")
+    active_pool = None
+    active_max_brier = None
+    active_only_proven = False
 
-    s1, s2, s3 = st.columns(3)
-    ms_avail = s1.checkbox("FotMob Lineups & Absences", value=True, key="ms_avail")
-    ms_ctx = s2.checkbox("Match Context (Slower)", value=False, key="ms_ctx")
-    ms_delay = s3.slider("Football.com Delay (s)", 0.25, 1.50, 0.45, 0.05, key="ms_delay")
+    if mega_source == "Forebet Cached DB (Instant)":
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            fb_start = st.date_input(
+                "Primary Date (e.g. Saturday)",
+                value=default_sat,
+                key="mega_fb_d1",
+            )
+        with c2:
+            fb_inc_2nd = st.checkbox("Include 2nd Day (Sunday)", value=True, key="mega_fb_inc2")
+            fb_end = st.date_input(
+                "2nd Date",
+                value=default_sat + timedelta(days=1),
+                disabled=not fb_inc_2nd,
+                key="mega_fb_d2",
+            )
+        with c3:
+            fb_max_brier = st.slider(
+                "Max League Brier", 0.45, 0.70, 0.62, 0.01, key="mega_fb_brier"
+            )
+            fb_only_proven = st.checkbox(
+                "Only Proven Leagues (n ≥ 15)", value=True, key="mega_fb_proven"
+            )
 
-    if st.button("1. Scan Weekend Pool", type="primary", key="ms_scan"):
-        scan_dates = [ms_date1.isoformat()]
-        if ms_use_day2 and ms_date2.isoformat() != ms_date1.isoformat():
-            scan_dates.append(ms_date2.isoformat())
+        if st.button("1. Load Forebet Pool", type="primary", key="btn_load_fb_mega"):
+            from engine.mega_slip_builder import load_forebet_mega_pool
 
-        pbar = st.progress(0.0, text="Discovering fixtures...")
+            dates = [fb_start.isoformat()]
+            if fb_inc_2nd and fb_end.isoformat() != fb_start.isoformat():
+                dates.append(fb_end.isoformat())
 
-        def _prog(i: int, total: int, label: str) -> None:
-            frac = min(1.0, max(0.0, i / max(1, total)))
-            pbar.progress(frac, text=f"Scanning {i}/{total}: {label}")
+            pool = load_forebet_mega_pool(dates, min_league_samples=15)
+            st.session_state["mega_fb_pool"] = pool
+            st.session_state["mega_fb_dates"] = dates
+            st.session_state.pop("ms_booking", None)
+            st.success(f"Loaded **{len(pool)}** 1X2 candidates across {', '.join(dates)}.")
 
-        scan_res = scan_weekend_slate(
-            dates=scan_dates,
-            max_shortlist=ms_shortlist,
-            delay_sec=ms_delay,
-            model_weight=ms_weight,
-            enrich_availability=ms_avail,
-            enrich_context=ms_ctx,
-            progress_callback=_prog,
+        if "mega_fb_pool" in st.session_state:
+            active_pool = st.session_state["mega_fb_pool"]
+            active_max_brier = fb_max_brier
+            active_only_proven = fb_only_proven
+            st.caption(
+                f"Active Forebet pool: **{len(active_pool)}** candidate legs "
+                f"({', '.join(st.session_state.get('mega_fb_dates', []))})."
+            )
+    else:
+        d1, d2, d3, d4 = st.columns([1.1, 1.1, 1.0, 1.0])
+        ms_date1 = d1.date_input("Primary Date (e.g. Saturday)", value=default_sat, key="ms_date1")
+        ms_use_day2 = d2.checkbox("Include 2nd Day (Sunday)", value=True, key="ms_use_day2")
+        ms_date2 = d2.date_input(
+            "2nd Date",
+            value=default_sat + timedelta(days=1),
+            disabled=not ms_use_day2,
+            key="ms_date2",
         )
-        pbar.empty()
-        st.session_state["ms_scan_res"] = scan_res
-        st.session_state.pop("ms_booking", None)
+        ms_shortlist = d3.slider("Max Fixtures to Scan", 15, 150, 60, 5, key="ms_shortlist")
+        ms_weight = d4.slider("Model Weight (w)", 0.0, 1.0, 0.30, 0.05, key="ms_weight")
 
-    if "ms_scan_res" in st.session_state:
-        scan_res = st.session_state["ms_scan_res"]
-        st.success(
-            f"Scanned **{scan_res.discovered_count}** fixture(s) → "
-            f"**{scan_res.quoted_count}** with live Football.com quotes "
-            f"(**{len(scan_res.leg_pool)}** candidate legs, {scan_res.unquoted_count} unlisted)."
-        )
-        if scan_res.warnings:
-            with st.expander(f"Scan Warnings ({len(scan_res.warnings)})"):
-                for w in scan_res.warnings[:40]:
-                    st.write(f"- {w}")
+        s1, s2, s3 = st.columns(3)
+        ms_avail = s1.checkbox("FotMob Lineups & Absences", value=True, key="ms_avail")
+        ms_ctx = s2.checkbox("Match Context (Slower)", value=False, key="ms_ctx")
+        ms_delay = s3.slider("Football.com Delay (s)", 0.25, 1.50, 0.45, 0.05, key="ms_delay")
 
+        if st.button("1. Scan Weekend Pool", type="primary", key="ms_scan"):
+            scan_dates = [ms_date1.isoformat()]
+            if ms_use_day2 and ms_date2.isoformat() != ms_date1.isoformat():
+                scan_dates.append(ms_date2.isoformat())
+
+            pbar = st.progress(0.0, text="Discovering fixtures...")
+
+            def _prog(i: int, total: int, label: str) -> None:
+                frac = min(1.0, max(0.0, i / max(1, total)))
+                pbar.progress(frac, text=f"Scanning {i}/{total}: {label}")
+
+            scan_res = scan_weekend_slate(
+                dates=scan_dates,
+                max_shortlist=ms_shortlist,
+                delay_sec=ms_delay,
+                model_weight=ms_weight,
+                enrich_availability=ms_avail,
+                enrich_context=ms_ctx,
+                progress_callback=_prog,
+            )
+            pbar.empty()
+            st.session_state["ms_scan_res"] = scan_res
+            st.session_state.pop("ms_booking", None)
+
+        if "ms_scan_res" in st.session_state:
+            scan_res = st.session_state["ms_scan_res"]
+            active_pool = scan_res.leg_pool
+            st.success(
+                f"Scanned **{scan_res.discovered_count}** fixture(s) → "
+                f"**{scan_res.quoted_count}** with live Football.com quotes "
+                f"(**{len(scan_res.leg_pool)}** candidate legs, {scan_res.unquoted_count} unlisted)."
+            )
+            if scan_res.warnings:
+                with st.expander(f"Scan Warnings ({len(scan_res.warnings)})"):
+                    for w in scan_res.warnings[:40]:
+                        st.write(f"- {w}")
+
+    if active_pool is not None:
         st.markdown("#### 2. Build & Rank Target-Odds Slip (Instant Re-Optimize)")
         o1, o2, o3, o4 = st.columns(4)
         ms_target = o1.number_input(
@@ -1778,7 +1838,7 @@ with tab_mega:
         )
 
         slip = build_mega_slip(
-            scan_res.leg_pool,
+            active_pool,
             target_odds=float(ms_target),
             mode=ms_mode,
             max_legs=int(ms_max_legs),
@@ -1786,6 +1846,8 @@ with tab_mega:
             min_leg_prob=ms_min_prob,
             max_uncertainty=ms_max_unc if ms_max_unc < 1.0 else None,
             exclude_disagreements=ms_excl_dis,
+            max_league_brier=active_max_brier,
+            require_known_league=active_only_proven,
         )
 
         for w in slip.warnings:
@@ -1823,6 +1885,7 @@ with tab_mega:
                     "Prob %": f"{c.prob * 100:.1f}%",
                     "Fair %": f"{c.fair_prob * 100:.1f}%" if c.fair_prob is not None else "—",
                     "EV": f"{c.ev * 100:+.1f}%",
+                    "Lg Brier": f"{c.league_brier:.4f}" if c.league_brier is not None else "—",
                     "Lineup": c.lineup_status,
                 }
                 for i, c in enumerate(slip.legs)
@@ -1833,7 +1896,8 @@ with tab_mega:
             slip_sig = tuple((c.match_key, c.market, c.outcome) for c in slip.legs)
             if len(bookable) < len(slip.legs):
                 st.caption(
-                    f"{len(slip.legs) - len(bookable)} leg(s) lacked a booking payload and will be skipped."
+                    f"{len(slip.legs) - len(bookable)} leg(s) lacked a live booking payload "
+                    "(Forebet cached rows need live Football.com lookup or Live Scan mode to book)."
                 )
             if bookable and st.button(
                 f"Generate Football.com Booking Code ({len(bookable)} Legs)",
@@ -1863,12 +1927,12 @@ with tab_mega:
                         "Odds": f"{c.odds:.2f}",
                         "Prob %": f"{c.prob * 100:.1f}%",
                         "EV": f"{c.ev * 100:+.1f}%",
+                        "Lg Brier": f"{c.league_brier:.4f}" if c.league_brier is not None else "—",
                         "Lineup": c.lineup_status,
                     }
                     for i, c in enumerate(slip.ranked_pool[:25])
                 ]
                 st.dataframe(pd.DataFrame(pool_rows), use_container_width=True, hide_index=True)
-
 
 # --- TAB 8: SLIP AUDITOR & TRIMMER ---
 with tab_auditor:
@@ -2136,7 +2200,7 @@ with tab_rollover:
 
                 rows = fetch_forebet_all(rb_date)
                 n = save_forebet_rows(rows, rb_date)
-                
+
                 from engine.rollover_screener import clear_forebet_stats_cache
                 clear_forebet_stats_cache()
                 st.success(f"Saved {n} Forebet rows for {rb_date}.")
