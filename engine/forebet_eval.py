@@ -113,3 +113,61 @@ def evaluate_forebet_benchmarks(
         exact_score_hits=exact_hits,
         by_league=by_league,
     )
+
+def evaluate_forebet_ou_benchmarks(limit: int = 25000) -> dict[str, Any]:
+    """Computes overall and per-league binary Brier score & hit rate for O/U 2.5."""
+    from data.storage import load_forebet_ou_benchmarks
+
+    rows = load_forebet_ou_benchmarks(limit=limit)
+    by_lg: dict[str, list[tuple[float, int, int]]] = defaultdict(list)
+
+    for r in rows:
+        parsed = _parse_score(r.get("ft_score") or "")
+        p_over = r.get("prob_over_25")
+        if parsed is None or p_over is None:
+            continue
+        try:
+            p_o = float(p_over)
+        except (TypeError, ValueError):
+            continue
+
+        hg, ag = parsed
+        y_over = 1 if (hg + ag) >= 3 else 0
+        pred_over = 1 if str(r.get("pred", "")).lower().startswith("over") else 0
+        hit = 1 if pred_over == y_over else 0
+        lg = str(r.get("league_tag") or "UNK")
+        by_lg[lg].append((p_o, y_over, hit))
+
+    by_league = []
+    all_pts = []
+    for lg, pts in by_lg.items():
+        all_pts.extend(pts)
+        n = len(pts)
+        brier = sum((p - y) ** 2 for p, y, _ in pts) / n
+        hit_rate = sum(h for _, _, h in pts) / n * 100.0
+        by_league.append(
+            {
+                "league_tag": lg,
+                "n": n,
+                "hit_rate_pct": round(hit_rate, 1),
+                "brier_ou25": round(brier, 4),
+            }
+        )
+
+    by_league.sort(key=lambda x: x["brier_ou25"])
+    overall_brier = (
+        round(sum((p - y) ** 2 for p, y, _ in all_pts) / len(all_pts), 4)
+        if all_pts
+        else None
+    )
+    overall_hit = (
+        round(sum(h for _, _, h in all_pts) / len(all_pts) * 100.0, 1)
+        if all_pts
+        else None
+    )
+    return {
+        "n_scored": len(all_pts),
+        "brier_ou25": overall_brier,
+        "hit_rate_pct": overall_hit,
+        "by_league": by_league,
+    }
