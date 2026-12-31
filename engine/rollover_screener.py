@@ -1,15 +1,11 @@
-from dataclasses import dataclass
-from typing import Any, Optional
 
+from typing import Any, Optional
 from data.storage import load_forebet_benchmarks
 from engine.forebet_eval import evaluate_forebet_benchmarks
-from itertools import combinations
-
 from dataclasses import dataclass
 from itertools import combinations
 from typing import Optional
 
-from data.storage import load_forebet_benchmarks
 from engine.forebet_eval import evaluate_forebet_benchmarks
 
 
@@ -130,9 +126,7 @@ def build_rollover_slate(
         r for r in hist_rows
         if str(r.get("match_date") or "") < match_date
     ]
-    bucket_rates = _compute_bucket_calibration(settled_hist, min_bucket_samples=25)
 
-    rows = load_forebet_benchmarks(match_date=match_date, limit=1000)
     candidates: list[RolloverCandidate] = []
 
     for r in rows:
@@ -232,3 +226,93 @@ def select_best_rollover_slip(
                 best_prod = prod
 
     return list(best_combo), round(best_prod, 2)
+
+
+def build_combined_rollover_slate(
+    match_date: str,
+    min_prob_1x2: float = 0.55,
+    max_brier_1x2: float = 0.63,
+    min_prob_ou: float = 0.58,
+    max_brier_ou: float = 0.23,
+    min_league_samples: int = 15,
+) -> list[RolloverCandidate]:
+    """
+    Combines 1X2 and O/U 2.5 Forebet candidates for match_date, applies each market's
+    own League Brier noise filter, and keeps only the single best pick per match.
+    """
+    from data.storage import load_forebet_ou_benchmarks
+    
+    # 1. Existing 1X2 slate (already uses cached rolling Brier scores)
+    cands_1x2 = build_rollover_slate(
+        match_date,
+        min_prob=min_prob_1x2,
+        max_league_brier=max_brier_1x2,
+        min_league_samples=min_league_samples,
+    )
+
+    # 2. O/U 2.5 slate using binary Brier (coin-flip baseline = 0.25)
+    ou_eval = evaluate_forebet_ou_benchmarks(limit=25000)
+    ou_briers: dict[str, float] = {
+        r["league_tag"]: r["brier_ou25"]
+        for r in ou_eval["by_league"]
+        if r["n"] >= min_league_samples
+    }
+    ou_counts: dict[str, int] = {
+        r["league_tag"]: r["n"] for r in ou_eval["by_league"]
+    }
+
+    cands_ou: list[RolloverCandidate] = []
+    for r in load_forebet_ou_benchmarks(match_date=match_date, limit=1000):
+        lg = str(r.get("league_tag") or "")
+        lg_brier = ou_briers.get(lg)
+        if lg_brier is not None and lg_brier > max_brier_ou:
+            continue
+
+        p_u = float(r.get("prob_under_25") or 0.0)
+        p_o = float(r.get("prob_over_25") or 0.0)
+        if p_u >= p_o:
+            pick, prob, odds = "Under 2.5", p_u, r.get("odds_under_25") or r.get("odds")
+        else:
+            pick, prob, odds = "Over 2.5", p_o, r.get("odds_over_25") or r.get("odds")
+
+        if prob < min_prob_ou:
+            continue
+
+        odds_f = float(odds) if odds is not None and float(odds) > 1.0 else None
+        edge = round(prob - (1.0 / odds_f), 4) if odds_f else None
+
+        cands_ou.append(
+            RolloverCandidate(
+                match_id=str(r.get("match_id") or ""),
+                home=str(r.get("home") or ""),
+                away=str(r.get("away") or ""),
+                league_tag=lg,
+                kickoff_raw=str(r.get("kickoff_raw") or match_date),
+                pick=pick,
+                model_prob=round(prob, 3),
+                raw_prob=round(prob, 3),
+                implied_odds=odds_f,
+                market_edge=edge,
+                league_brier=lg_brier,
+                league_samples=ou_counts.get(lg, 0),
+            )
+        )
+
+    # 3. Consolidate: keep at most 1 best pick per match (highest edge if priced, else highest prob)
+    best_by_match: dict[str, RolloverCandidate] = {}
+    for c in cands_1x2 + cands_ou:
+        key = f"{c.home.strip().lower()}::{c.away.strip().lower()}"
+        prev = best_by_match.get(key)
+        if prev is None:
+            best_by_match[key] = c
+            continue
+
+        c_score = (c.market_edge is not None, c.market_edge or -9.0, c.model_prob)
+        p_score = (prev.market_edge is not None, prev.market_edge or -9.0, prev.model_prob)
+        if c_score > p_score:
+            best_by_match[key] = c
+
+    return sorted(
+        best_by_match.values(),
+        key=lambda x: (-x.model_prob, -(x.market_edge or -9.0)),
+    )

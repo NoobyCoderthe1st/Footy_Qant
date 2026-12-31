@@ -3,13 +3,12 @@ import os
 import pandas as pd
 import streamlit as st
 
-
 from engine.quant_model import build_analyst_brief
 from data.forebet_client import parse_forebet_rich_html
 from engine.quant_model import evaluate_rich_forebet_signals
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
-from typing import Any, Literal, Optional
+from typing import Any, Literal, Optional, cast
 from engine.rollover_screener import (
     build_combined_rollover_slate,
     build_rollover_slate,
@@ -64,6 +63,7 @@ from models.domain import (
     PlayerAbsence,
     PlayerPosition,
     Selection,
+    TeamMetrics,
 )
 from utils.team_registry import canonical_pair_key, team_similarity
 from engine.post_mortem import (
@@ -1356,7 +1356,10 @@ with tab_bt:
         key="bt_min_train",
     )
 
-    rep = run_walk_forward_backtest(snapshot_kind=bt_kind, min_train_size=bt_min_train)
+    rep = run_walk_forward_backtest(
+        snapshot_kind=cast(Literal["ALL", "SCREENED", "BOOKED"], bt_kind),
+        min_train_size=bt_min_train,
+    )
 
     if rep.readiness == "ACTIONABLE":
         st.success(f"**{rep.readiness}** — {rep.settled_count} settled pre-kickoff leg(s).")
@@ -1845,7 +1848,7 @@ with tab_mega:
         slip = build_mega_slip(
             active_pool,
             target_odds=float(ms_target),
-            mode=ms_mode,
+            mode=cast(Literal["max_hit_prob", "safest_legs", "max_ev"], ms_mode),
             max_legs=int(ms_max_legs),
             min_leg_odds=float(ms_min_odds),
             min_leg_prob=ms_min_prob,
@@ -2026,8 +2029,8 @@ with tab_auditor:
                         try:
                             fx_stub = Fixture(
                                 fixture_id=f"sa_{idx}",
-                                home={"name": home},
-                                away={"name": away},
+                                home=TeamMetrics(name=home, rank=10, last_5=[]),
+                                away=TeamMetrics(name=away, rank=10, last_5=[]),
                                 league="",
                                 league_tier=1,
                                 kickoff=datetime.now(timezone.utc),

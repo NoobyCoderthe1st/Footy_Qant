@@ -170,23 +170,77 @@ def parse_forebet_ou_html(html: str, match_date: str) -> list[ForebetOURow]:
     return rows
 
 
+def _to_float(val: object) -> Optional[float]:
+    if val in (None, "", "-"):
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
 def fetch_forebet_ou(match_date: str) -> list[ForebetOURow]:
-    """Fetches and parses Forebet Under/Over 2.5 predictions for a date (YYYY-MM-DD)."""
+    """Fetches all Forebet Under/Over 2.5 predictions for a date (YYYY-MM-DD) via getrs.php JSON."""
     from curl_cffi import requests
 
-    today = date.today()
-    target = date.fromisoformat(match_date)
-    if target == today:
-        slug = "today"
-    elif target == today + timedelta(days=1):
-        slug = "tomorrow"
-    else:
-        slug = match_date
-
-    url = f"https://www.forebet.com/en/football-tips-and-predictions-for-{slug}/predictions-under-over-goals"
+    url = (
+        f"https://www.forebet.com/scripts/getrs.php"
+        f"?ln=en&tp=uo&in={match_date}&ord=0&tz=+60&tzs=0&tze=0"
+    )
     r = requests.get(url, impersonate="chrome", timeout=20)
     r.raise_for_status()
-    return parse_forebet_ou_html(r.text, match_date)
+    payload = r.json()
+
+    # getrs.php wraps rows in a nested list [[row, ...]]
+    if isinstance(payload, list) and payload and isinstance(payload[0], list):
+        raw_rows = payload[0]
+    elif isinstance(payload, list):
+        raw_rows = payload
+    else:
+        raw_rows = []
+
+    rows: list[ForebetOURow] = []
+    for item in raw_rows:
+        if not isinstance(item, dict):
+            continue
+        p_u_raw = _to_float(item.get("pr_under"))
+        p_o_raw = _to_float(item.get("pr_over"))
+        if p_u_raw is None or p_o_raw is None:
+            continue
+
+        p_under = p_u_raw / 100.0
+        p_over = p_o_raw / 100.0
+        pred = "Under" if p_under >= p_over else "Over"
+
+        h_sc = item.get("Host_SC")
+        g_sc = item.get("Guest_SC")
+        ft_score = (
+            f"{h_sc}-{g_sc}"
+            if str(h_sc).isdigit() and str(g_sc).isdigit()
+            else None
+        )
+
+        rows.append(
+            ForebetOURow(
+                match_id=str(item.get("id") or ""),
+                match_date=str(item.get("DATE") or match_date),
+                league_tag=str(item.get("short_tag") or ""),
+                home=str(item.get("HOST_NAME") or ""),
+                away=str(item.get("GUEST_NAME") or ""),
+                kickoff_raw=str(item.get("DATE_BAH") or match_date),
+                prob_under_25=p_under,
+                prob_over_25=p_over,
+                pred=pred,
+                avg_goals=_to_float(item.get("goalsavg")),
+                odds=_to_float(item.get("odds_under_over")),
+                odds_under_25=_to_float(item.get("best_under")),
+                odds_over_25=_to_float(item.get("best_over")),
+                ft_score=ft_score,
+            )
+        )
+    return rows
+
+
 @dataclass
 class ForebetTeamStats:
     played: Optional[int] = None
