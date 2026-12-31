@@ -58,6 +58,39 @@ def _compute_bucket_calibration(
     }
 
 
+def _compute_ou_bucket_calibration(
+    settled_rows: list[dict],
+    min_bucket_samples: int = 25,
+) -> dict[int, float]:
+    """Maps 10% O/U 2.5 confidence bucket (50..90) to empirical hit rate."""
+    buckets: dict[int, list[int]] = {}
+    for r in settled_rows:
+        ft = str(r.get("ft_score") or "")
+        if "-" not in ft:
+            continue
+        try:
+            hg, ag = map(int, ft.split("-", 1))
+        except ValueError:
+            continue
+        p_u = r.get("prob_under_25")
+        p_o = r.get("prob_over_25")
+        if p_u is None or p_o is None:
+            continue
+
+        p_u_f, p_o_f = float(p_u), float(p_o)
+        p_pick = max(p_u_f, p_o_f)
+        pick_over = p_o_f > p_u_f
+        actual_over = (hg + ag) >= 3
+        b_key = int(min(90, max(50, (p_pick * 100) // 10 * 10)))
+        buckets.setdefault(b_key, []).append(1 if pick_over == actual_over else 0)
+
+    return {
+        b: sum(vals) / len(vals)
+        for b, vals in buckets.items()
+        if len(vals) >= min_bucket_samples
+    }
+
+
 def _calibrate_prob(raw_p: float, bucket_rates: dict[int, float], shrink: float = 0.5) -> float:
     """Blends raw Forebet prob with empirical bucket hit rate (shrink=0.5 prevents overfitting)."""
     b_key = int(min(90, max(0, raw_p * 100 // 10 * 10)))
@@ -254,7 +287,7 @@ def build_combined_rollover_slate(
         min_league_samples=min_league_samples,
     )
 
-    # 2. O/U 2.5 slate using binary Brier (coin-flip baseline = 0.25)
+    # 2. O/U 2.5 slate using binary Brier (coin-flip baseline = 0.25) + bucket calibration
     ou_eval = evaluate_forebet_ou_benchmarks(limit=25000)
     ou_briers: dict[str, float] = {
         r["league_tag"]: r["brier_ou25"]
@@ -264,6 +297,12 @@ def build_combined_rollover_slate(
     ou_counts: dict[str, int] = {
         r["league_tag"]: r["n"] for r in ou_eval["by_league"]
     }
+
+    ou_hist = [
+        r for r in load_forebet_ou_benchmarks(limit=25000)
+        if str(r.get("match_date") or "") < match_date
+    ]
+    ou_buckets = _compute_ou_bucket_calibration(ou_hist, min_bucket_samples=25)
 
     cands_ou: list[RolloverCandidate] = []
     for r in load_forebet_ou_benchmarks(match_date=match_date, limit=1000):
@@ -275,15 +314,16 @@ def build_combined_rollover_slate(
         p_u = float(r.get("prob_under_25") or 0.0)
         p_o = float(r.get("prob_over_25") or 0.0)
         if p_u >= p_o:
-            pick, prob, odds = "Under 2.5", p_u, r.get("odds_under_25") or r.get("odds")
+            pick, raw_prob, odds = "Under 2.5", p_u, r.get("odds_under_25") or r.get("odds")
         else:
-            pick, prob, odds = "Over 2.5", p_o, r.get("odds_over_25") or r.get("odds")
+            pick, raw_prob, odds = "Over 2.5", p_o, r.get("odds_over_25") or r.get("odds")
 
-        if prob < min_prob_ou:
+        cal_prob = _calibrate_prob(raw_prob, ou_buckets, shrink=0.75)
+        if cal_prob < min_prob_ou:
             continue
 
         odds_f = float(odds) if odds is not None and float(odds) > 1.0 else None
-        edge = round(prob - (1.0 / odds_f), 4) if odds_f else None
+        edge = round(cal_prob - (1.0 / odds_f), 4) if odds_f else None
 
         cands_ou.append(
             RolloverCandidate(
@@ -293,8 +333,8 @@ def build_combined_rollover_slate(
                 league_tag=lg,
                 kickoff_raw=str(r.get("kickoff_raw") or match_date),
                 pick=pick,
-                model_prob=round(prob, 3),
-                raw_prob=round(prob, 3),
+                model_prob=round(cal_prob, 3),
+                raw_prob=round(raw_prob, 3),
                 implied_odds=odds_f,
                 market_edge=edge,
                 league_brier=lg_brier,
