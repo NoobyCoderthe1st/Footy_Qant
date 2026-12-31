@@ -1,7 +1,7 @@
 import math
 from collections.abc import Sequence
 from decimal import Decimal
-from typing import Annotated, Literal, Optional
+from typing import Annotated, Any, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field, SkipValidation
 
@@ -727,7 +727,7 @@ def evaluate_uncertainty_adjusted_blend(
     flow: MatchFlowAnalysis,
     sel: Selection,
     leg_odds: Optional[Decimal] = None,
-) -> dict[str, object]:
+) -> dict[str, Any]:
     """
     Computes market-fair probability, canonical disagreement alarm (>=10%),
     and an uncertainty-shrunk Bayesian blend for slip ranking.
@@ -1272,7 +1272,11 @@ def build_analyst_brief(
         confidence = "LOW"
         best_angle = "No standout angle — better options on the board."
 
-    headline = f"{action} ({confidence} Confidence) — {verdict['script']}"
+    script_label = verdict.get("script", "NO_EDGE")
+    if action in ("PLAY", "LEAN") and script_label == "NO_EDGE":
+        if "TERRITORIAL_EDGE" in flags_str or "2H_COLLAPSE" in flags_str or "UNDER_LEAN" in flags_str:
+            script_label = "RICH_SIGNAL_EDGE"
+    headline = f"{action} ({confidence} Confidence) — {script_label}"
     return {
         "headline": headline,
         "confidence": confidence,
