@@ -345,71 +345,160 @@ def build_mega_slip(
 def load_forebet_mega_pool(
     match_dates: list[str],
     min_league_samples: int = 15,
+    include_1x2: bool = True,
+    include_ou: bool = True,
+    max_brier_ou: float = 0.23,
+    min_prob_ou: float = 0.55,
+    shrink_ou: float = 0.75,
 ) -> list[LegCandidate]:
     """
     Builds a Weekend Mega-Slip LegCandidate pool from cached SQLite forebet_benchmarks
-    using the exact same rolling League Brier scores as the Rollover Builder.
+    (1X2) and forebet_ou_benchmarks (calibrated O/U 2.5) using rolling League Brier scores.
     """
-    from data.storage import load_forebet_benchmarks
-    from engine.rollover_screener import _cached_forebet_stats
+    from data.storage import load_forebet_benchmarks, load_forebet_ou_benchmarks
+    from engine.forebet_eval import evaluate_forebet_ou_benchmarks
+    from engine.rollover_screener import (
+        _cached_forebet_stats,
+        _calibrate_prob,
+        _compute_ou_bucket_calibration,
+    )
 
     if not match_dates:
         return []
 
     ref_date = min(match_dates)
-    eval_summary, _ = _cached_forebet_stats(ref_date)
-    league_briers: dict[str, float] = {
-        row["league_tag"]: float(row["brier_1x2"])
-        for row in eval_summary.by_league
-        if row["n"] >= min_league_samples
-    }
-
     candidates: list[LegCandidate] = []
-    for m_date in dict.fromkeys(match_dates):
-        rows = load_forebet_benchmarks(match_date=m_date, limit=1000)
-        for r in rows:
-            home = str(r.get("home_team") or r.get("home") or "").strip()
-            away = str(r.get("away_team") or r.get("away") or "").strip()
-            if not home or not away:
-                continue
 
-            league = str(r.get("league_tag") or "").strip()
-            kickoff = str(r.get("kickoff") or m_date)
-            match_key = f"{m_date}:{home.lower()}:{away.lower()}"
-            lg_brier = league_briers.get(league)
+    if include_1x2:
+        eval_summary, _ = _cached_forebet_stats(ref_date)
+        league_briers: dict[str, float] = {
+            row["league_tag"]: float(row["brier_1x2"])
+            for row in eval_summary.by_league
+            if row["n"] >= min_league_samples
+        }
 
-            # Expand 1X2 probabilities/odds into separate LegCandidates
-            for pick_lbl, p_key, o_key in (
-                ("1", "prob_1", "odds_1"),
-                ("X", "prob_x", "odds_x"),
-                ("2", "prob_2", "odds_2"),
-            ):
-                raw_p = r.get(p_key)
-                raw_o = r.get(o_key)
-                if raw_p is None or raw_o is None:
+        for m_date in dict.fromkeys(match_dates):
+            rows = load_forebet_benchmarks(match_date=m_date, limit=1000)
+            for r in rows:
+                home = str(r.get("home_team") or r.get("home") or "").strip()
+                away = str(r.get("away_team") or r.get("away") or "").strip()
+                if not home or not away:
+                    continue
+
+                league = str(r.get("league_tag") or "").strip()
+                kickoff = str(r.get("kickoff") or m_date)
+                match_key = f"{m_date}:{home.lower()}:{away.lower()}"
+                lg_brier = league_briers.get(league)
+
+                for pick_lbl, p_key, o_key in (
+                    ("1", "prob_1", "odds_1"),
+                    ("X", "prob_x", "odds_x"),
+                    ("2", "prob_2", "odds_2"),
+                ):
+                    raw_p = r.get(p_key)
+                    raw_o = r.get(o_key)
+                    if raw_p is None or raw_o is None:
+                        continue
+                    try:
+                        p = float(raw_p)
+                        o = float(raw_o)
+                    except (TypeError, ValueError):
+                        continue
+                    if p > 1.0:
+                        p /= 100.0
+                    if p <= 0.0 or o <= 1.01:
+                        continue
+
+                    candidates.append(
+                        LegCandidate(
+                            match_key=match_key,
+                            home=home,
+                            away=away,
+                            league=league,
+                            kickoff=kickoff,
+                            market="1X2",
+                            outcome=pick_lbl,
+                            odds=o,
+                            model_prob=p,
+                            league_brier=lg_brier,
+                        )
+                    )
+
+    if include_ou:
+        ou_eval = evaluate_forebet_ou_benchmarks(limit=25000)
+        ou_briers: dict[str, float] = {
+            row["league_tag"]: float(row["brier_ou25"])
+            for row in ou_eval["by_league"]
+            if row["n"] >= min_league_samples
+        }
+
+        ou_hist = [
+            r
+            for r in load_forebet_ou_benchmarks(limit=25000)
+            if str(r.get("match_date") or "") < ref_date
+        ]
+        ou_buckets = _compute_ou_bucket_calibration(ou_hist, min_bucket_samples=25)
+
+        for m_date in dict.fromkeys(match_dates):
+            for r in load_forebet_ou_benchmarks(match_date=m_date, limit=1000):
+                home = str(r.get("home_team") or r.get("home") or "").strip()
+                away = str(r.get("away_team") or r.get("away") or "").strip()
+                if not home or not away:
+                    continue
+
+                league = str(r.get("league_tag") or "").strip()
+                lg_brier = ou_briers.get(league)
+                if lg_brier is not None and lg_brier > max_brier_ou:
+                    continue
+
+                kickoff = str(r.get("kickoff_raw") or m_date)
+                match_key = f"{m_date}:{home.lower()}:{away.lower()}"
+
+                p_u = r.get("prob_under_25")
+                p_o = r.get("prob_over_25")
+                if p_u is None or p_o is None:
                     continue
                 try:
-                    p = float(raw_p)
-                    o = float(raw_o)
+                    p_u_f = float(p_u)
+                    p_o_f = float(p_o)
                 except (TypeError, ValueError):
                     continue
-                if p > 1.0:
-                    p /= 100.0
-                if p <= 0.0 or o <= 1.01:
-                    continue
 
-                candidates.append(
-                    LegCandidate(
-                        match_key=match_key,
-                        home=home,
-                        away=away,
-                        league=league,
-                        kickoff=kickoff,
-                        market="1X2",
-                        outcome=pick_lbl,
-                        odds=o,
-                        model_prob=p,
-                        league_brier=lg_brier,
+                if p_u_f > 1.0:
+                    p_u_f /= 100.0
+                if p_o_f > 1.0:
+                    p_o_f /= 100.0
+
+                for outcome, raw_p, raw_o in (
+                    ("Under 2.5", p_u_f, r.get("odds_under_25") or r.get("odds")),
+                    ("Over 2.5", p_o_f, r.get("odds_over_25") or r.get("odds")),
+                ):
+                    if raw_o is None:
+                        continue
+                    try:
+                        o = float(raw_o)
+                    except (TypeError, ValueError):
+                        continue
+                    if o <= 1.01:
+                        continue
+
+                    cal_p = _calibrate_prob(raw_p, ou_buckets, shrink=shrink_ou)
+                    if cal_p < min_prob_ou:
+                        continue
+
+                    candidates.append(
+                        LegCandidate(
+                            match_key=match_key,
+                            home=home,
+                            away=away,
+                            league=league,
+                            kickoff=kickoff,
+                            market="Over/Under 2.5",
+                            outcome=outcome,
+                            odds=o,
+                            model_prob=cal_p,
+                            league_brier=lg_brier,
+                        )
                     )
-                )
+
     return candidates
