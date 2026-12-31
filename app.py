@@ -65,7 +65,6 @@ from engine.post_mortem import (
 )
 from data.forebet_client import parse_forebet_match_html
 from engine.quant_model import classify_low_block_profile, evaluate_tactical_matchup
-from engine.rollover_screener import build_rollover_slate
 
 
 @st.cache_data(ttl=900, show_spinner=False)
@@ -2047,7 +2046,7 @@ with tab_rollover:
                 st.rerun()
             except Exception as exc:
                 st.error(f"Sync failed (Cloudflare/network): {exc}")
-                
+
     cands = build_rollover_slate(
         rb_date,
         min_prob=rb_min_prob,
@@ -2106,6 +2105,7 @@ with tab_rollover:
                 hide_index=True,
             )
 
+            slip_sig = tuple((c.match_id, c.pick) for c in best_legs)
             if st.button(
                 f"Book Recommended {len(best_legs)}-Leg Slip on Football.com",
                 type="primary",
@@ -2122,14 +2122,14 @@ with tab_rollover:
                             match_q = next(
                                 (
                                     q for q in quotes
-                                    if q.get("market") == "1X2"
-                                    and str(q.get("outcome", "")).upper() in valid_outcomes
-                                    and q.get("order_payload")
+                                    if getattr(q, "market", "") == "1X2"
+                                    and str(getattr(q, "outcome", "")).upper() in valid_outcomes
+                                    and getattr(q, "order_payload", None)
                                 ),
                                 None,
                             )
                             if match_q:
-                                payloads.append(match_q["order_payload"])
+                                payloads.append(match_q.order_payload)
                             else:
                                 missing.append(f"{leg.home} vs {leg.away} ({leg.pick})")
                         except Exception as exc:
@@ -2141,12 +2141,13 @@ with tab_rollover:
                     if payloads:
                         try:
                             code = create_booking_code(payloads)
-                            st.session_state["rb_booking_code"] = code
+                            st.session_state["rb_booking_code"] = (slip_sig, code)
                         except Exception as exc:
                             st.error(f"Booking failed: {exc}")
 
-            if st.session_state.get("rb_booking_code"):
-                st.success(f"Football.com Booking Code: **{st.session_state['rb_booking_code']}**")
+            saved_rb = st.session_state.get("rb_booking_code")
+            if isinstance(saved_rb, tuple) and saved_rb[0] == slip_sig:
+                st.success(f"Football.com Booking Code: **{saved_rb[1]}**")
         else:
             st.info("No 1–3 leg combination landed inside the target odds range. Widen Min Prob or Target Odds.")
     else:

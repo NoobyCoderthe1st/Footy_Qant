@@ -17,3 +17,10 @@ __pycache__/
 data/cache/
 
 data/cache/
+
+# Local scratch HTML/PDF dumps
+*.pdf
+forebet_sample.html
+forebet_sample_files/
+*_files/
+Kuching FA*.html
