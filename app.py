@@ -3,6 +3,8 @@ import os
 import pandas as pd
 import streamlit as st
 
+from data.forebet_client import parse_forebet_rich_html
+from engine.quant_model import evaluate_rich_forebet_signals
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal, Optional
@@ -2167,6 +2169,16 @@ with tab_rollover:
         a_prof = classify_low_block_profile(away_st.possession_pct, away_st.gf_per_game, away_st.ga_per_game)
         verdict = evaluate_tactical_matchup(h_prof, a_prof, away_st.ga_per_game, away_st.gf_per_game)
 
+        rich = parse_forebet_rich_html(html_text)
+        sig = evaluate_rich_forebet_signals(rich)
+
+        if sig["flags"]:
+            st.info("**Rich Signals:** " + " | ".join(sig["flags"]))
+        if sig["suggested_markets"]:
+            st.caption("**Extra angles:** " + ", ".join(sig["suggested_markets"]))
+        for w in sig.get("warnings", []):
+            st.warning(w)
+
         m1, m2 = st.columns(2)
         m1.metric(
             "Home Profile",
@@ -2184,3 +2196,21 @@ with tab_rollover:
         )
         if verdict["avoid_markets"]:
             st.warning(f"Avoid: {', '.join(verdict['avoid_markets'])}")
+
+        c_cmp, c_mkt = st.columns([1.3, 1.0])
+        with c_cmp:
+            st.markdown("#### Venue-Split Comparison (Home at H vs Away at A)")
+            if sig.get("comparison"):
+                st.dataframe(
+                    pd.DataFrame(sig["comparison"]),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+        with c_mkt:
+            st.markdown("#### Forebet Multi-Market Edges")
+            if sig.get("markets"):
+                st.dataframe(
+                    pd.DataFrame(sig["markets"]),
+                    use_container_width=True,
+                    hide_index=True,
+                )
