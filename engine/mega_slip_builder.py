@@ -33,6 +33,7 @@ class LegCandidate:
     disagreement_flag: bool = False
     specifier: Optional[str] = None
     order_payload: Optional[dict[str, Any]] = None
+    league_brier: Optional[float] = None  # <-- NEW: empirical Forebet Lg Brier
 
     @property
     def prob(self) -> float:
@@ -86,6 +87,8 @@ def _filter_candidates(
     min_leg_prob: float,
     max_uncertainty: Optional[float],
     exclude_disagreements: bool,
+    max_league_brier: Optional[float] = None,
+    require_known_league: bool = False,
 ) -> list[LegCandidate]:
     out: list[LegCandidate] = []
     for c in candidates:
@@ -98,6 +101,10 @@ def _filter_candidates(
         if max_uncertainty is not None and c.uncertainty_score > max_uncertainty:
             continue
         if exclude_disagreements and c.disagreement_flag:
+            continue
+        if require_known_league and c.league_brier is None:
+            continue
+        if max_league_brier is not None and c.league_brier is not None and c.league_brier > max_league_brier:
             continue
         out.append(c)
     return out
@@ -225,6 +232,8 @@ def build_mega_slip(
     max_uncertainty: Optional[float] = None,
     exclude_disagreements: bool = False,
     max_overshoot_ratio: float = 1.20,
+    max_league_brier: Optional[float] = None,
+    require_known_league: bool = False,
 ) -> MegaSlipResult:
     """
     Constructs a target-odds accumulator (e.g. 100x–1,000x+) with at most one leg per match.
@@ -331,3 +340,76 @@ def build_mega_slip(
             f"(~1 in {round(1.0 / result.combined_prob):,})."
         )
     return result
+
+
+def load_forebet_mega_pool(
+    match_dates: list[str],
+    min_league_samples: int = 15,
+) -> list[LegCandidate]:
+    """
+    Builds a Weekend Mega-Slip LegCandidate pool from cached SQLite forebet_benchmarks
+    using the exact same rolling League Brier scores as the Rollover Builder.
+    """
+    from data.storage import load_forebet_benchmarks
+    from engine.rollover_screener import _cached_forebet_stats
+
+    if not match_dates:
+        return []
+
+    ref_date = min(match_dates)
+    eval_summary, _ = _cached_forebet_stats(ref_date)
+    league_briers: dict[str, float] = {
+        row["league_tag"]: float(row["brier_1x2"])
+        for row in eval_summary.by_league
+        if row["n"] >= min_league_samples
+    }
+
+    candidates: list[LegCandidate] = []
+    for m_date in dict.fromkeys(match_dates):
+        rows = load_forebet_benchmarks(match_date=m_date, limit=1000)
+        for r in rows:
+            home = str(r.get("home_team") or r.get("home") or "").strip()
+            away = str(r.get("away_team") or r.get("away") or "").strip()
+            if not home or not away:
+                continue
+
+            league = str(r.get("league_tag") or "").strip()
+            kickoff = str(r.get("kickoff") or m_date)
+            match_key = f"{m_date}:{home.lower()}:{away.lower()}"
+            lg_brier = league_briers.get(league)
+
+            # Expand 1X2 probabilities/odds into separate LegCandidates
+            for pick_lbl, p_key, o_key in (
+                ("1", "prob_1", "odds_1"),
+                ("X", "prob_x", "odds_x"),
+                ("2", "prob_2", "odds_2"),
+            ):
+                raw_p = r.get(p_key)
+                raw_o = r.get(o_key)
+                if raw_p is None or raw_o is None:
+                    continue
+                try:
+                    p = float(raw_p)
+                    o = float(raw_o)
+                except (TypeError, ValueError):
+                    continue
+                if p > 1.0:
+                    p /= 100.0
+                if p <= 0.0 or o <= 1.01:
+                    continue
+
+                candidates.append(
+                    LegCandidate(
+                        match_key=match_key,
+                        home=home,
+                        away=away,
+                        league=league,
+                        kickoff=kickoff,
+                        market="1X2",
+                        outcome=pick_lbl,
+                        odds=o,
+                        model_prob=p,
+                        league_brier=lg_brier,
+                    )
+                )
+    return candidates
