@@ -1140,3 +1140,145 @@ def evaluate_rich_forebet_signals(rich: dict[str, Any]) -> dict[str, Any]:
         "comparison": comparison,
         "markets": market_rows,
     }
+
+
+def build_analyst_brief(
+    rich: dict[str, Any],
+    h_prof: str,
+    a_prof: str,
+    verdict: dict[str, Any],
+    sig: dict[str, Any],
+) -> dict[str, Any]:
+    """
+    Produces a structured, opinionated scouting report in plain English
+    from Forebet's venue-split payload—so the user never has to interpret
+    raw numbers manually.
+    """
+    h_ft = rich.get("home", {}).get("ft", {})
+    a_ft = rich.get("away", {}).get("ft", {})
+    h_ht1 = rich.get("home", {}).get("ht1", {})
+    a_ht1 = rich.get("away", {}).get("ht1", {})
+    h_ht2 = rich.get("home", {}).get("ht2", {})
+    a_ht2 = rich.get("away", {}).get("ht2", {})
+
+    if not h_ft or not a_ft:
+        return {
+            "headline": "PASS — Insufficient venue-split data in uploaded HTML.",
+            "confidence": "LOW",
+            "action": "SKIP",
+            "best_angle": "None",
+            "tactical_story": ["Could not extract full get_ovd() venue splits."],
+            "red_flags": ["Incomplete HTML payload."],
+            "avoid": [],
+        }
+
+    h_pl = max(1, h_ft["pl"][1])
+    a_pl = max(1, a_ft["pl"][2])
+
+    h_gf, h_ga = h_ft["scr"][1] / h_pl, h_ft["cnd"][1] / h_pl
+    a_gf, a_ga = a_ft["scr"][2] / a_pl, a_ft["cnd"][2] / a_pl
+    h_da = h_ft["dan_attacks"][1] / h_pl
+    a_da = a_ft["dan_attacks"][2] / a_pl
+    h_u25 = (h_ft["un2.5"][1] / h_pl) * 100
+    a_u25 = (a_ft["un2.5"][2] / a_pl) * 100
+    h_sn = (h_ft["sn"][1] / h_pl) * 100
+    a_sn = (a_ft["sn"][2] / a_pl) * 100
+
+    story: list[str] = []
+    red_flags: list[str] = []
+    avoid: list[str] = list(verdict.get("avoid_markets") or [])
+
+    # 1. Territorial & attacking profile
+    da_diff = a_da - h_da
+    if da_diff >= 12:
+        story.append(
+            f"Away side dictates the dangerous zones ({a_da:.1f} vs {h_da:.1f} dangerous attacks/gm at these venues)."
+        )
+    elif da_diff <= -12:
+        story.append(
+            f"Home side carries the territorial threat ({h_da:.1f} vs {a_da:.1f} dangerous attacks/gm at these venues)."
+        )
+    else:
+        story.append(
+            f"Even territorial battle ({h_da:.1f} H vs {a_da:.1f} A dangerous attacks/gm) — fine margins likely."
+        )
+
+    # 2. Half-by-half game script
+    if h_ht2 and h_ht2["cnd"][1] >= 2 * max(1, h_ht1["cnd"][1]):
+        story.append(
+            f"Home side fades badly after the break (concedes {h_ht1['cnd'][1]} in 1H vs {h_ht2['cnd'][1]} in 2H at home). "
+            f"Expect a tighter first half and a late opening."
+        )
+    if a_ht2 and a_ht2["cnd"][2] >= 2 * max(1, a_ht1["cnd"][2]):
+        story.append(
+            f"Away side leaks after halftime on the road ({a_ht1['cnd'][2]} 1H GA → {a_ht2['cnd'][2]} 2H GA)."
+        )
+
+    # 3. Goal environment
+    if h_u25 >= 65 and a_u25 >= 50:
+        story.append(
+            f"Low-scoring profile: Under 2.5 hits in {h_u25:.0f}% of home games and {a_u25:.0f}% of away games."
+        )
+    if h_sn <= 55:
+        story.append(f"Home attack blanks regularly here (scored in only {h_sn:.0f}% of home fixtures).")
+    if a_sn <= 55:
+        story.append(f"Away attack struggles to score on the road (scored in only {a_sn:.0f}% of away fixtures).")
+
+    # 4. Pull best positive-edge market from Forebet table
+    best_mkt = None
+    best_edge = -999.0
+    for row in sig.get("markets", []):
+        edge_str = str(row.get("Raw Edge", "—")).replace("%", "").replace("+", "").strip()
+        try:
+            edge_val = float(edge_str)
+            if edge_val > best_edge:
+                best_edge = edge_val
+                best_mkt = row
+        except ValueError:
+            continue
+
+    # 5. Red flags
+    if h_pl < 5 or a_pl < 5:
+        red_flags.append(f"Thin venue sample (Home n={h_pl}, Away n={a_pl}) — treat splits with caution.")
+    for w in sig.get("warnings", []):
+        red_flags.append(w)
+
+    # 6. Final Action & Confidence
+    flags_str = " ".join(sig.get("flags", []))
+    score = 0
+    if "TERRITORIAL_EDGE" in flags_str:
+        score += 1
+    if "2H_COLLAPSE" in flags_str:
+        score += 1
+    if "UNDER_LEAN" in flags_str:
+        score += 1
+    if best_mkt and best_edge >= 5.0:
+        score += 2
+    elif best_mkt and best_edge >= 0.0:
+        score += 1
+    if h_pl < 5 or a_pl < 5:
+        score -= 2
+
+    if score >= 3 and best_mkt and best_edge > 0:
+        action = "PLAY"
+        confidence = "HIGH" if score >= 4 else "MEDIUM"
+        best_angle = f"{best_mkt['Market']} — {best_mkt['Pick']} ({best_mkt['Forebet %']} @ {best_mkt['Odds']}, Edge {best_mkt['Raw Edge']})"
+    elif score >= 2 and best_mkt:
+        action = "LEAN"
+        confidence = "MEDIUM"
+        best_angle = f"{best_mkt['Market']} — {best_mkt['Pick']} ({best_mkt['Forebet %']} @ {best_mkt['Odds']}, Edge {best_mkt['Raw Edge']})"
+    else:
+        action = "PASS"
+        confidence = "LOW"
+        best_angle = "No standout angle — better options on the board."
+
+    headline = f"{action} ({confidence} Confidence) — {verdict['script']}"
+    return {
+        "headline": headline,
+        "confidence": confidence,
+        "action": action,
+        "best_angle": best_angle,
+        "tactical_story": story,
+        "red_flags": red_flags,
+        "avoid": list(dict.fromkeys(avoid)),
+    }

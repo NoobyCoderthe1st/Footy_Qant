@@ -3,6 +3,7 @@ import os
 import pandas as pd
 import streamlit as st
 
+from engine.quant_model import build_analyst_brief
 from data.forebet_client import parse_forebet_rich_html
 from engine.quant_model import evaluate_rich_forebet_signals
 from datetime import date, datetime, timedelta, timezone
@@ -1612,6 +1613,22 @@ with tab_analyze:
 
                 rich = parse_forebet_rich_html(html_text)
                 sig = evaluate_rich_forebet_signals(rich)
+
+                brief = build_analyst_brief(rich, h_prof, a_prof, verdict, sig)
+                if brief["action"] == "PLAY":
+                    st.success(f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}")
+                elif brief["action"] == "LEAN":
+                    st.info(f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}")
+                else:
+                    st.warning(f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}")
+
+                st.markdown("**Analyst Read:**")
+                for line in brief["tactical_story"]:
+                    st.markdown(f"- {line}")
+                if brief["avoid"]:
+                    st.markdown(f"- **Avoid:** {', '.join(brief['avoid'])}")
+                if brief["red_flags"]:
+                    st.caption("⚠ " + " | ".join(brief["red_flags"]))
 
                 if sig["flags"]:
                     st.info("**Rich Signals:** " + " | ".join(sig["flags"]))
