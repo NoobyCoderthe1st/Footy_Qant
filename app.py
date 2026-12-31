@@ -3,13 +3,18 @@ import os
 import pandas as pd
 import streamlit as st
 
+
 from engine.quant_model import build_analyst_brief
 from data.forebet_client import parse_forebet_rich_html
 from engine.quant_model import evaluate_rich_forebet_signals
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal, Optional
-from engine.rollover_screener import build_rollover_slate, select_best_rollover_slip
+from engine.rollover_screener import (
+    build_combined_rollover_slate,
+    build_rollover_slate,
+    select_best_rollover_slip,
+)
 from booker.client import create_booking_code, fetch_booking_code, fetch_match_quotes
 from engine.slip_auditor import (
     AuditedLeg as SlipAuditedLeg,
@@ -2182,10 +2187,25 @@ with tab_rollover:
     st.info(f"Step {current_step}: **₦{step_in:,.0f}** × {target_mult:.2f}x → **₦{step_out:,.0f}**")
 
     st.divider()
+    rb_market = st.radio(
+        "Market Mode",
+        ["Combined (1X2 + O/U 2.5)", "1X2 Only", "O/U 2.5 Only"],
+        horizontal=True,
+        key="rb_market_mode",
+    )
+
     f1, f2, f3 = st.columns(3)
     rb_date = f1.date_input("Slate Date", value=date.today(), key="rb_date").isoformat()
-    rb_min_prob = f2.slider("Min Forebet 1X2 Prob", 0.45, 0.75, 0.55, 0.01, key="rb_min_prob")
-    rb_max_brier = f3.slider("Max League Brier (Noise Filter)", 0.50, 0.70, 0.63, 0.01, key="rb_max_brier")
+    rb_min_prob = f2.slider("Min 1X2 Prob", 0.45, 0.75, 0.55, 0.01, key="rb_min_prob")
+    rb_max_brier = f3.slider("Max 1X2 League Brier", 0.50, 0.70, 0.63, 0.01, key="rb_max_brier")
+
+    rb_min_prob_ou = 0.58
+    rb_max_brier_ou = 0.23
+    if rb_market in ("Combined (1X2 + O/U 2.5)", "O/U 2.5 Only"):
+        o1, o2 = st.columns(2)
+        rb_min_prob_ou = o1.slider("Min O/U 2.5 Prob", 0.50, 0.80, 0.58, 0.01, key="rb_min_prob_ou")
+        rb_max_brier_ou = o2.slider("Max O/U 2.5 League Brier", 0.15, 0.25, 0.23, 0.01, key="rb_max_brier_ou")
+
     rb_known_only = st.checkbox(
         "Only Proven Leagues (hide leagues with <15 settled games)",
         value=False,
@@ -2193,26 +2213,46 @@ with tab_rollover:
     )
 
     if st.button(f"Sync {rb_date} Forebet Slate into DB", key="rb_sync_btn"):
-        with st.spinner(f"Fetching Forebet JSON for {rb_date}..."):
+        with st.spinner(f"Fetching Forebet 1X2 + O/U 2.5 JSON for {rb_date}..."):
             try:
-                from data.forebet_client import fetch_forebet_all
-                from data.storage import save_forebet_rows
-
-                rows = fetch_forebet_all(rb_date)
-                n = save_forebet_rows(rows, rb_date)
-
+                from data.forebet_client import fetch_forebet_all, fetch_forebet_ou
+                from data.storage import save_forebet_ou_rows, save_forebet_rows
                 from engine.rollover_screener import clear_forebet_stats_cache
+
+                n_1x2 = save_forebet_rows(fetch_forebet_all(rb_date), rb_date)
+                n_ou = save_forebet_ou_rows(fetch_forebet_ou(rb_date), rb_date)
                 clear_forebet_stats_cache()
-                st.success(f"Saved {n} Forebet rows for {rb_date}.")
+                st.success(f"Saved {n_1x2} 1X2 rows and {n_ou} O/U 2.5 rows for {rb_date}.")
                 st.rerun()
             except Exception as exc:
                 st.error(f"Sync failed (Cloudflare/network): {exc}")
 
-    cands = build_rollover_slate(
-        rb_date,
-        min_prob=rb_min_prob,
-        max_league_brier=rb_max_brier,
-    )
+    if rb_market == "Combined (1X2 + O/U 2.5)":
+        cands = build_combined_rollover_slate(
+            rb_date,
+            min_prob_1x2=rb_min_prob,
+            max_brier_1x2=rb_max_brier,
+            min_prob_ou=rb_min_prob_ou,
+            max_brier_ou=rb_max_brier_ou,
+        )
+    elif rb_market == "1X2 Only":
+        cands = build_rollover_slate(
+            rb_date,
+            min_prob=rb_min_prob,
+            max_league_brier=rb_max_brier,
+        )
+    else:
+        cands = build_combined_rollover_slate(
+            rb_date,
+            min_prob_1x2=1.01,  # excludes 1X2 so only O/U 2.5 remains
+            max_brier_1x2=0.0,
+            min_prob_ou=rb_min_prob_ou,
+            max_brier_ou=rb_max_brier_ou,
+        )
+
+    if rb_known_only:
+        cands = [c for c in cands if c.league_brier is not None]
+
     if cands:
         st.dataframe(
             pd.DataFrame(
@@ -2234,7 +2274,6 @@ with tab_rollover:
             hide_index=True,
         )
 
-        # Auto-select the best ~target_mult combo + Football.com booking button
         proven_cands = [c for c in cands if c.league_brier is not None]
         best_legs, best_odds = select_best_rollover_slip(
             proven_cands,
@@ -2276,15 +2315,23 @@ with tab_rollover:
                 with st.spinner("Resolving live Football.com quotes & generating booking code..."):
                     payloads = []
                     missing = []
-                    pick_aliases = {"1": {"1", "HOME"}, "X": {"X", "DRAW"}, "2": {"2", "AWAY"}}
+                    pick_aliases = {
+                        "1": ("1X2", {"1", "HOME"}),
+                        "X": ("1X2", {"X", "DRAW"}),
+                        "2": ("1X2", {"2", "AWAY"}),
+                        "OVER 2.5": ("OVER/UNDER", {"OVER 2.5", "OVER", "O 2.5"}),
+                        "UNDER 2.5": ("OVER/UNDER", {"UNDER 2.5", "UNDER", "U 2.5"}),
+                    }
                     for leg in best_legs:
                         try:
                             quotes = fetch_match_quotes(leg.home, leg.away)
-                            valid_outcomes = pick_aliases.get(leg.pick.upper(), {leg.pick.upper()})
+                            target_mkt, valid_outcomes = pick_aliases.get(
+                                leg.pick.upper(), ("1X2", {leg.pick.upper()})
+                            )
                             match_q = next(
                                 (
                                     q for q in quotes
-                                    if getattr(q, "market", "") == "1X2"
+                                    if target_mkt in str(getattr(q, "market", "")).upper()
                                     and str(getattr(q, "outcome", "")).upper() in valid_outcomes
                                     and getattr(q, "order_payload", None)
                                 ),
