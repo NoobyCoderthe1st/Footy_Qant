@@ -1731,6 +1731,13 @@ with tab_mega:
                 "Only Proven Leagues (n ≥ 15)", value=True, key="mega_fb_proven"
             )
 
+        fb_mkt_mode = st.radio(
+            "Forebet Weekend Markets",
+            ["Combined (1X2 + O/U 2.5)", "1X2 Only", "O/U 2.5 Only"],
+            horizontal=True,
+            key="mega_fb_market_mode",
+        )
+
         if st.button("1. Load Forebet Pool", type="primary", key="btn_load_fb_mega"):
             from engine.mega_slip_builder import load_forebet_mega_pool
 
@@ -1738,11 +1745,22 @@ with tab_mega:
             if fb_inc_2nd and fb_end.isoformat() != fb_start.isoformat():
                 dates.append(fb_end.isoformat())
 
-            pool = load_forebet_mega_pool(dates, min_league_samples=15)
+            inc_1x2 = fb_mkt_mode in ("Combined (1X2 + O/U 2.5)", "1X2 Only")
+            inc_ou = fb_mkt_mode in ("Combined (1X2 + O/U 2.5)", "O/U 2.5 Only")
+
+            pool = load_forebet_mega_pool(
+                dates,
+                min_league_samples=15,
+                include_1x2=inc_1x2,
+                include_ou=inc_ou,
+                max_brier_ou=0.23,
+            )
             st.session_state["mega_fb_pool"] = pool
             st.session_state["mega_fb_dates"] = dates
             st.session_state.pop("ms_booking", None)
-            st.success(f"Loaded **{len(pool)}** 1X2 candidates across {', '.join(dates)}.")
+            st.success(
+                f"Loaded **{len(pool)}** {fb_mkt_mode} candidate legs across {', '.join(dates)}."
+            )
 
         if "mega_fb_pool" in st.session_state:
             active_pool = st.session_state["mega_fb_pool"]
