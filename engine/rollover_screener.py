@@ -5,6 +5,14 @@ from data.storage import load_forebet_benchmarks
 from engine.forebet_eval import evaluate_forebet_benchmarks
 from itertools import combinations
 
+from dataclasses import dataclass
+from itertools import combinations
+from typing import Optional
+
+from data.storage import load_forebet_benchmarks
+from engine.forebet_eval import evaluate_forebet_benchmarks
+
+
 @dataclass
 class RolloverCandidate:
     match_id: str
@@ -17,8 +25,46 @@ class RolloverCandidate:
     implied_odds: Optional[float]
     market_edge: Optional[float]
     league_brier: Optional[float]
+    raw_prob: Optional[float] = None
+    league_samples: int = 0
     tactical_script: Optional[str] = None
     allowed_markets: Optional[list[str]] = None
+
+
+def _compute_bucket_calibration(
+    settled_rows: list[dict],
+    min_bucket_samples: int = 25,
+) -> dict[int, float]:
+    """Maps 10% prob bucket (e.g. 50 -> [0.50, 0.60)) to empirical win rate."""
+    buckets: dict[int, list[int]] = {}
+    for r in settled_rows:
+        actual = str(r.get("actual_result") or "").strip().upper()
+        pick = str(r.get("predicted_pick") or "").strip().upper()
+        if actual not in ("1", "X", "2") or pick not in ("1", "X", "2"):
+            continue
+
+        prob_map = {"1": r.get("prob_1"), "X": r.get("prob_x"), "2": r.get("prob_2")}
+        p = prob_map.get(pick)
+        if p is None:
+            continue
+
+        b_key = int(min(90, max(0, float(p) * 100 // 10 * 10)))
+        buckets.setdefault(b_key, []).append(1 if actual == pick else 0)
+
+    return {
+        b: sum(vals) / len(vals)
+        for b, vals in buckets.items()
+        if len(vals) >= min_bucket_samples
+    }
+
+
+def _calibrate_prob(raw_p: float, bucket_rates: dict[int, float], shrink: float = 0.5) -> float:
+    """Blends raw Forebet prob with empirical bucket hit rate (shrink=0.5 prevents overfitting)."""
+    b_key = int(min(90, max(0, raw_p * 100 // 10 * 10)))
+    emp = bucket_rates.get(b_key)
+    if emp is None:
+        return round(raw_p, 4)
+    return round((1.0 - shrink) * raw_p + shrink * emp, 4)
 
 
 def build_rollover_slate(
@@ -27,14 +73,26 @@ def build_rollover_slate(
     max_league_brier: float = 0.64,
     min_league_samples: int = 15,
     max_legs: int = 3,
+    require_known_league: bool = False,
 ) -> list[RolloverCandidate]:
-    """Ranks daily Forebet rows into high-floor rollover candidates."""
-    eval_summary = evaluate_forebet_benchmarks(limit=5000)
+    """Ranks daily Forebet rows using rolling league Brier scores and empirical calibration."""
+    eval_summary = evaluate_forebet_benchmarks(limit=10000)
     league_briers: dict[str, float] = {
         row["league_tag"]: row["brier_1x2"]
         for row in eval_summary.by_league
         if row["n"] >= min_league_samples
     }
+    league_counts: dict[str, int] = {
+        row["league_tag"]: row["n"] for row in eval_summary.by_league
+    }
+
+    # Build empirical calibration from historical settled rows (excluding target date)
+    hist_rows = load_forebet_benchmarks(limit=10000)
+    settled_hist = [
+        r for r in hist_rows
+        if str(r.get("match_date") or "") < match_date
+    ]
+    bucket_rates = _compute_bucket_calibration(settled_hist, min_bucket_samples=25)
 
     rows = load_forebet_benchmarks(match_date=match_date, limit=1000)
     candidates: list[RolloverCandidate] = []
@@ -42,7 +100,10 @@ def build_rollover_slate(
     for r in rows:
         lg = str(r.get("league_tag") or "")
         lg_brier = league_briers.get(lg)
-        # Skip leagues that have enough samples and are known to be noisy
+        lg_n = league_counts.get(lg, 0)
+
+        if require_known_league and lg_brier is None:
+            continue
         if lg_brier is not None and lg_brier > max_league_brier:
             continue
 
@@ -50,13 +111,17 @@ def build_rollover_slate(
         prob_map = {"1": r.get("prob_1"), "X": r.get("prob_x"), "2": r.get("prob_2")}
         odds_map = {"1": r.get("odds_1"), "X": r.get("odds_x"), "2": r.get("odds_2")}
 
-        p = prob_map.get(pick)
-        if p is None or float(p) < min_prob:
+        raw_p = prob_map.get(pick)
+        if raw_p is None:
+            continue
+        raw_pf = float(raw_p)
+        cal_p = _calibrate_prob(raw_pf, bucket_rates, shrink=0.5)
+        if cal_p < min_prob:
             continue
 
         odds = odds_map.get(pick)
         odds_f = float(odds) if odds is not None and float(odds) > 1.0 else None
-        edge = round(float(p) - (1.0 / odds_f), 4) if odds_f else None
+        edge = round(cal_p - (1.0 / odds_f), 4) if odds_f else None
 
         candidates.append(
             RolloverCandidate(
@@ -66,16 +131,22 @@ def build_rollover_slate(
                 league_tag=lg,
                 kickoff_raw=str(r.get("kickoff_raw") or ""),
                 pick=pick,
-                model_prob=round(float(p), 3),
+                model_prob=round(cal_p, 3),
+                raw_prob=round(raw_pf, 3),
                 implied_odds=odds_f,
                 market_edge=edge,
                 league_brier=lg_brier,
+                league_samples=lg_n,
             )
         )
 
-    # Sort by highest model probability, then sharpest league Brier
+    # Sort: proven leagues first, then highest calibrated prob, then sharpest Brier
     candidates.sort(
-        key=lambda c: (-c.model_prob, c.league_brier if c.league_brier is not None else 0.65)
+        key=lambda c: (
+            0 if c.league_brier is not None else 1,
+            -c.model_prob,
+            c.league_brier if c.league_brier is not None else 0.70,
+        )
     )
     return candidates[: max(1, max_legs * 4)]
 
