@@ -2185,7 +2185,7 @@ with tab_rollover:
     f1, f2, f3 = st.columns(3)
     rb_date = f1.date_input("Slate Date", value=date.today(), key="rb_date").isoformat()
     rb_min_prob = f2.slider("Min Forebet 1X2 Prob", 0.45, 0.75, 0.55, 0.01, key="rb_min_prob")
-    rb_max_brier = f3.slider("Max League Brier (Noise Filter)", 0.50, 0.70, 0.64, 0.01, key="rb_max_brier")
+    rb_max_brier = f3.slider("Max League Brier (Noise Filter)", 0.50, 0.70, 0.63, 0.01, key="rb_max_brier")
     rb_known_only = st.checkbox(
         "Only Proven Leagues (hide leagues with <15 settled games)",
         value=False,

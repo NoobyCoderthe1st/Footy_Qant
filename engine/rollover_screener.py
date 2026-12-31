@@ -105,7 +105,7 @@ def clear_forebet_stats_cache() -> None:
 def build_rollover_slate(
     match_date: str,
     min_prob: float = 0.55,
-    max_league_brier: float = 0.64,
+    max_league_brier: float = 0.63,
     min_league_samples: int = 15,
     max_legs: int = 3,
     require_known_league: bool = False,
