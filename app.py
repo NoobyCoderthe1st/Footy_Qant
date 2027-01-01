@@ -2401,134 +2401,227 @@ with tab_rollover:
         st.info(f"No cached Forebet benchmarks found for {rb_date}. Backfill or upload a match HTML below.")
 
     st.divider()
-    st.subheader("Tactical Check (Cloudflare-Safe HTML Upload)")
-    uploaded_html = st.file_uploader(
-        "Drop a saved Forebet match .html file (e.g. forebet_sample.html)",
+    st.divider()
+    st.subheader("Tactical Check (Cloudflare-Safe Batch HTML Upload)")
+    uploaded_htmls = st.file_uploader(
+        "Drop one or more saved Forebet match .html files",
         type=["html", "htm"],
-        key="rb_html_upload",
+        accept_multiple_files=True,
+        key="rb_html_upload_batch",
     )
-    if uploaded_html is not None:
-        html_text = uploaded_html.read().decode("utf-8", errors="ignore")
-        home_st, away_st = parse_forebet_match_html(html_text)
-        h_prof = classify_low_block_profile(home_st.possession_pct, home_st.gf_per_game, home_st.ga_per_game)
-        a_prof = classify_low_block_profile(away_st.possession_pct, away_st.gf_per_game, away_st.ga_per_game)
-        verdict = evaluate_tactical_matchup(
-            h_prof,
-            a_prof,
-            away_st.ga_per_game,
-            away_st.gf_per_game,
-            home_st.ga_per_game,
-            home_st.gf_per_game,
-        )
-
-        rich = parse_forebet_rich_html(html_text)
-        sig = evaluate_rich_forebet_signals(rich)
-
-        brief = build_analyst_brief(rich, h_prof, a_prof, verdict, sig)
-        if brief["action"] == "PLAY":
-            st.success(f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}")
-        elif brief["action"] == "LEAN":
-            st.info(f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}")
-        else:
-            st.warning(f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}")
-
-        st.markdown("**Analyst Read:**")
-        for line in brief["tactical_story"]:
-            st.markdown(f"- {line}")
-        if brief["avoid"]:
-            st.markdown(f"- **Avoid:** {', '.join(brief['avoid'])}")
-        if brief["red_flags"]:
-            st.caption("⚠ " + " | ".join(brief["red_flags"]))
-            
-        if sig["flags"]:
-            st.info("**Rich Signals:** " + " | ".join(sig["flags"]))
-        if sig["suggested_markets"]:
-            st.caption("**Extra angles:** " + ", ".join(sig["suggested_markets"]))
-        for w in sig.get("warnings", []):
-            st.warning(w)
-
-        m1, m2 = st.columns(2)
-        m1.metric(
-            "Home Profile",
-            h_prof,
-            f"GF {home_st.gf_per_game} | GA {home_st.ga_per_game} | Poss {home_st.possession_pct}%",
-        )
-        m2.metric(
-            "Away Profile",
-            a_prof,
-            f"GF {away_st.gf_per_game} | GA {away_st.ga_per_game} | Poss {away_st.possession_pct}%",
-        )
-        if verdict["script"] != "NO_EDGE":
-            st.success(
-                f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
-                f"{verdict['note']}"
-            )
-        elif brief["action"] in ("PLAY", "LEAN"):
-            st.info(
-                f"Base Profile: **NO_EDGE** ({h_prof} vs {a_prof}), overridden by Rich Signals above."
-            )
-        else:
-            st.warning(
-                f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
-                f"{verdict['note']}"
-            )
-        if verdict["avoid_markets"]:
-            st.warning(f"Avoid: {', '.join(verdict['avoid_markets'])}")
-
-        c_cmp, c_mkt = st.columns([1.3, 1.0])
+    if uploaded_htmls:
         from engine.quant_model import compute_venue_split_dixon_coles
 
-        dc = compute_venue_split_dixon_coles(
-            home_gf=float(home_st.gf_per_game or 1.35),
-            home_ga=float(home_st.ga_per_game or 1.35),
-            away_gf=float(away_st.gf_per_game or 1.35),
-            away_ga=float(away_st.ga_per_game or 1.35),
-            home_games=int(getattr(home_st, "games", 6) or 6),
-            away_games=int(getattr(away_st, "games", 6) or 6),
-        )
-        if dc:
-            st.markdown("#### Venue-Split Dixon-Coles Projection (Shrunk for Small Samples)")
-            dc1, dc2, dc3, dc4 = st.columns(4)
-            dc1.metric("Venue xG (H / A)", f"{dc['lambda_home']} – {dc['lambda_away']}", f"Total {dc['total_xg']}")
-            dc2.metric("1X2 Fair %", f"{dc['p_home']*100:.0f}% / {dc['p_draw']*100:.0f}% / {dc['p_away']*100:.0f}%")
-            dc3.metric("O/U 2.5 Fair %", f"O {dc['p_over25']*100:.0f}% | U {dc['p_under25']*100:.0f}%")
-            dc4.metric("BTTS Fair %", f"Y {dc['p_btts_yes']*100:.0f}% | N {dc['p_btts_no']*100:.0f}%")
+        action_rank = {"PLAY": 0, "LEAN": 1, "PASS": 2}
+        batch_items: list[dict[str, Any]] = []
 
-            sc_line = " | ".join(f"**{sc}** ({pct}%)" for sc, pct in dc["top_scorelines"])
-            st.caption(f"Top 5 Exact Scorelines: {sc_line}")
-        from engine.quant_model import compute_venue_split_dixon_coles
+        for f_obj in uploaded_htmls:
+            try:
+                html_text = f_obj.read().decode("utf-8", errors="ignore")
+                home_st, away_st = parse_forebet_match_html(html_text)
+                h_prof = classify_low_block_profile(
+                    home_st.possession_pct, home_st.gf_per_game, home_st.ga_per_game
+                )
+                a_prof = classify_low_block_profile(
+                    away_st.possession_pct, away_st.gf_per_game, away_st.ga_per_game
+                )
+                verdict = evaluate_tactical_matchup(
+                    h_prof,
+                    a_prof,
+                    away_st.ga_per_game,
+                    away_st.gf_per_game,
+                    home_st.ga_per_game,
+                    home_st.gf_per_game,
+                )
+                rich = parse_forebet_rich_html(html_text)
+                sig = evaluate_rich_forebet_signals(rich)
+                brief = build_analyst_brief(rich, h_prof, a_prof, verdict, sig)
+                dc = compute_venue_split_dixon_coles(
+                    home_gf=float(home_st.gf_per_game or 1.35),
+                    home_ga=float(home_st.ga_per_game or 1.35),
+                    away_gf=float(away_st.gf_per_game or 1.35),
+                    away_ga=float(away_st.ga_per_game or 1.35),
+                    home_games=int(getattr(home_st, "games", 6) or 6),
+                    away_games=int(getattr(away_st, "games", 6) or 6),
+                )
 
-        dc = compute_venue_split_dixon_coles(
-            home_gf=float(home_st.gf_per_game or 1.35),
-            home_ga=float(home_st.ga_per_game or 1.35),
-            away_gf=float(away_st.gf_per_game or 1.35),
-            away_ga=float(away_st.ga_per_game or 1.35),
-            home_games=int(getattr(home_st, "games", 6) or 6),
-            away_games=int(getattr(away_st, "games", 6) or 6),
-        )
-        if dc:
-            st.markdown("#### Venue-Split Dixon-Coles Projection (Shrunk for Small Samples)")
-            dc1, dc2, dc3, dc4 = st.columns(4)
-            dc1.metric("Venue xG (H / A)", f"{dc['lambda_home']} – {dc['lambda_away']}", f"Total {dc['total_xg']}")
-            dc2.metric("1X2 Fair %", f"{dc['p_home']*100:.0f}% / {dc['p_draw']*100:.0f}% / {dc['p_away']*100:.0f}%")
-            dc3.metric("O/U 2.5 Fair %", f"O {dc['p_over25']*100:.0f}% | U {dc['p_under25']*100:.0f}%")
-            dc4.metric("BTTS Fair %", f"Y {dc['p_btts_yes']*100:.0f}% | N {dc['p_btts_no']*100:.0f}%")
+                h_name = getattr(rich, "home_team", None) or getattr(home_st, "team", None) or ""
+                a_name = getattr(rich, "away_team", None) or getattr(away_st, "team", None) or ""
+                label = f"{h_name} vs {a_name}".strip() if (h_name or a_name) else f_obj.name
 
-            sc_line = " | ".join(f"**{sc}** ({pct}%)" for sc, pct in dc["top_scorelines"])
-            st.caption(f"Top 5 Exact Scorelines: {sc_line}")
-        with c_cmp:
-            st.markdown("#### Venue-Split Comparison (Home at H vs Away at A)")
-            if sig.get("comparison"):
+                batch_items.append(
+                    {
+                        "label": label,
+                        "filename": f_obj.name,
+                        "home_st": home_st,
+                        "away_st": away_st,
+                        "h_prof": h_prof,
+                        "a_prof": a_prof,
+                        "verdict": verdict,
+                        "rich": rich,
+                        "sig": sig,
+                        "brief": brief,
+                        "dc": dc,
+                        "sort_key": (
+                            action_rank.get(str(brief.get("action", "PASS")).upper(), 2),
+                            -int(len(sig.get("flags") or [])),
+                            label.lower(),
+                        ),
+                    }
+                )
+            except Exception as exc:
+                st.warning(f"Could not parse `{f_obj.name}`: {exc}")
+
+        if batch_items:
+            batch_items.sort(key=lambda x: x["sort_key"])
+
+            if len(batch_items) > 1:
+                st.markdown(f"#### Ranked Tactical Shortlist ({len(batch_items)} Matches)")
+                shortlist_rows = []
+                for it in batch_items:
+                    dc = it["dc"] or {}
+                    shortlist_rows.append(
+                        {
+                            "Match": it["label"],
+                            "Action": it["brief"].get("action", "PASS"),
+                            "Script": it["verdict"].get("script", "NO_EDGE"),
+                            "Profiles": f"{it['h_prof']} vs {it['a_prof']}",
+                            "Best Angle": it["brief"].get("best_angle", "—"),
+                            "Venue xG": (
+                                f"{dc['lambda_home']}–{dc['lambda_away']}"
+                                if dc
+                                else "—"
+                            ),
+                            "DC O2.5 / BTTS": (
+                                f"{dc['p_over25']*100:.0f}% / {dc['p_btts_yes']*100:.0f}%"
+                                if dc
+                                else "—"
+                            ),
+                            "Signals": len(it["sig"].get("flags") or []),
+                        }
+                    )
                 st.dataframe(
-                    pd.DataFrame(sig["comparison"]),
+                    pd.DataFrame(shortlist_rows),
                     use_container_width=True,
                     hide_index=True,
                 )
-        with c_mkt:
-            st.markdown("#### Forebet Multi-Market Edges")
-            if sig.get("markets"):
-                st.dataframe(
-                    pd.DataFrame(sig["markets"]),
-                    use_container_width=True,
-                    hide_index=True,
+
+            for idx, it in enumerate(batch_items):
+                brief = it["brief"]
+                verdict = it["sig"]
+                t_verdict = it["verdict"]
+                home_st = it["home_st"]
+                away_st = it["away_st"]
+                h_prof = it["h_prof"]
+                a_prof = it["a_prof"]
+                dc = it["dc"]
+
+                exp_title = (
+                    f"{brief['action']} | {it['label']} — "
+                    f"{t_verdict['script']} | {brief['best_angle']}"
                 )
+                with st.expander(exp_title, expanded=(idx == 0)):
+                    if brief["action"] == "PLAY":
+                        st.success(
+                            f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}"
+                        )
+                    elif brief["action"] == "LEAN":
+                        st.info(
+                            f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}"
+                        )
+                    else:
+                        st.warning(
+                            f"### {brief['headline']}\n**Best Angle:** {brief['best_angle']}"
+                        )
+
+                    st.markdown("**Analyst Read:**")
+                    for line in brief["tactical_story"]:
+                        st.markdown(f"- {line}")
+                    if brief["avoid"]:
+                        st.markdown(f"- **Avoid:** {', '.join(brief['avoid'])}")
+                    if brief["red_flags"]:
+                        st.caption("⚠ " + " | ".join(brief["red_flags"]))
+
+                    if verdict["flags"]:
+                        st.info("**Rich Signals:** " + " | ".join(verdict["flags"]))
+                    if verdict["suggested_markets"]:
+                        st.caption("**Extra angles:** " + ", ".join(verdict["suggested_markets"]))
+                    for w in verdict.get("warnings", []):
+                        st.warning(w)
+
+                    m1, m2 = st.columns(2)
+                    m1.metric(
+                        "Home Profile",
+                        h_prof,
+                        f"GF {home_st.gf_per_game} | GA {home_st.ga_per_game} | Poss {home_st.possession_pct}%",
+                    )
+                    m2.metric(
+                        "Away Profile",
+                        a_prof,
+                        f"GF {away_st.gf_per_game} | GA {away_st.ga_per_game} | Poss {away_st.possession_pct}%",
+                    )
+
+                    if t_verdict["script"] != "NO_EDGE":
+                        st.success(
+                            f"Script: **{t_verdict['script']}** — "
+                            f"Allowed: {', '.join(t_verdict['allowed_markets']) or 'Skip'} | "
+                            f"{t_verdict['note']}"
+                        )
+                    elif brief["action"] in ("PLAY", "LEAN"):
+                        st.info(
+                            f"Base Profile: **NO_EDGE** ({h_prof} vs {a_prof}), overridden by Rich Signals above."
+                        )
+                    else:
+                        st.warning(
+                            f"Script: **{t_verdict['script']}** — "
+                            f"Allowed: {', '.join(t_verdict['allowed_markets']) or 'Skip'} | "
+                            f"{t_verdict['note']}"
+                        )
+
+                    if t_verdict["avoid_markets"]:
+                        st.warning(f"Avoid: {', '.join(t_verdict['avoid_markets'])}")
+
+                    c_cmp, c_mkt = st.columns([1.3, 1.0])
+                    with c_cmp:
+                        st.markdown("#### Venue-Split Comparison (Home at H vs Away at A)")
+                        if verdict.get("comparison"):
+                            st.dataframe(
+                                pd.DataFrame(verdict["comparison"]),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+                    with c_mkt:
+                        st.markdown("#### Forebet Multi-Market Edges")
+                        if verdict.get("markets"):
+                            st.dataframe(
+                                pd.DataFrame(verdict["markets"]),
+                                use_container_width=True,
+                                hide_index=True,
+                            )
+
+                    if dc:
+                        st.markdown(
+                            "#### Venue-Split Dixon-Coles Projection (Shrunk for Small Samples)"
+                        )
+                        dc1, dc2, dc3, dc4 = st.columns(4)
+                        dc1.metric(
+                            "Venue xG (H / A)",
+                            f"{dc['lambda_home']} – {dc['lambda_away']}",
+                            f"Total {dc['total_xg']}",
+                        )
+                        dc2.metric(
+                            "1X2 Fair %",
+                            f"{dc['p_home']*100:.0f}% / {dc['p_draw']*100:.0f}% / {dc['p_away']*100:.0f}%",
+                        )
+                        dc3.metric(
+                            "O/U 2.5 Fair %",
+                            f"O {dc['p_over25']*100:.0f}% | U {dc['p_under25']*100:.0f}%",
+                        )
+                        dc4.metric(
+                            "BTTS Fair %",
+                            f"Y {dc['p_btts_yes']*100:.0f}% | N {dc['p_btts_no']*100:.0f}%",
+                        )
+                        sc_line = " | ".join(
+                            f"**{sc}** ({pct}%)" for sc, pct in dc["top_scorelines"]
+                        )
+                        st.caption(f"Top 5 Exact Scorelines: {sc_line}")
