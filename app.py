@@ -2302,22 +2302,28 @@ with tab_rollover:
         cands = [c for c in cands if c.league_brier is not None]
 
     @st.cache_data(ttl=300, show_spinner=False)
-    def _load_pred_meta(date_str: str) -> dict[str, tuple[str, float]]:
+    def _load_pred_meta(date_str: str) -> dict[str, tuple[str, float, float]]:
         with sqlite3.connect("data/footy_quant.db") as con:
             rows = con.execute(
-                "SELECT match_id, predicted_score, avg_goals FROM forebet_benchmarks WHERE match_date = ?",
+                "SELECT match_id, predicted_score, avg_goals, prob_1 FROM forebet_benchmarks WHERE match_date = ?",
                 (date_str,),
             ).fetchall()
-        return {str(mid): (str(ps or ""), float(ag or 0.0)) for mid, ps, ag in rows}
+        return {
+            str(mid): (str(ps or ""), float(ag or 0.0), float(p1 or 0.0))
+            for mid, ps, ag, p1 in rows
+        }
 
     pred_meta_map = _load_pred_meta(rb_date)
 
     def _margin_signal_badge(cand: Any) -> str:
         mid = str(getattr(cand, "match_id", ""))
-        ps_meta, ag_meta = pred_meta_map.get(mid, ("", 0.0))
+        ps_meta, ag_meta, p1_meta = pred_meta_map.get(mid, ("", 0.0, 0.0))
         ps = str(getattr(cand, "predicted_score", "") or ps_meta)
         badges: list[str] = []
 
+        if p1_meta >= 0.70:
+            badges.append("⭐ P1≥70%")
+            
         if ag_meta >= 3.20:
             badges.append("🔥 HI-GOALS (O1.5 83% / O2.5 65%)")
 
