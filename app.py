@@ -2661,52 +2661,33 @@ with tab_rollover:
 
                         live_quotes = st.session_state.get(cache_key)
                         if live_quotes:
-                            dc_ref = dc or {}
-                            fair_map = {
-                                ("1X2", "1"): dc_ref.get("p_home"),
-                                ("1X2", "X"): dc_ref.get("p_draw"),
-                                ("1X2", "2"): dc_ref.get("p_away"),
-                                ("OVER/UNDER", "OVER 2.5"): dc_ref.get("p_over25"),
-                                ("OVER/UNDER", "UNDER 2.5"): dc_ref.get("p_under25"),
-                                ("BTTS", "YES"): dc_ref.get("p_btts_yes"),
-                                ("BTTS", "NO"): dc_ref.get("p_btts_no"),
-                            }
-                            cmp_rows = []
-                            for q in live_quotes:
-                                mkt_u = str(getattr(q, "market", "")).upper()
-                                out_u = str(getattr(q, "outcome", "")).upper()
-                                odds_v = float(getattr(q, "odds", 0) or 0)
-                                if odds_v <= 1.01:
-                                    continue
-                                fair_p = None
-                                if "1X2" in mkt_u and out_u in ("1", "X", "2"):
-                                    fair_p = fair_map.get(("1X2", out_u))
-                                elif "OVER/UNDER" in mkt_u and out_u in ("OVER 2.5", "UNDER 2.5"):
-                                    fair_p = fair_map.get(("OVER/UNDER", out_u))
-                                elif "BTTS" in mkt_u and out_u in ("YES", "NO"):
-                                    fair_p = fair_map.get(("BTTS", out_u))
-                                if fair_p is not None:
-                                    imp_p = 1.0 / odds_v
-                                    edge = fair_p - imp_p
-                                    cmp_rows.append(
-                                        {
-                                            "Market": mkt_u,
-                                            "Pick": out_u,
-                                            "Live Odds": round(odds_v, 2),
-                                            "Implied %": f"{imp_p*100:.1f}%",
-                                            "DC Fair %": f"{fair_p*100:.1f}%",
-                                            "Real Edge": f"{edge*100:+.1f}%",
-                                        }
-                                    )
-                            if cmp_rows:
-                                st.markdown("#### Live Football.com vs Venue-Split DC Edge")
+                            from engine.quant_model import apply_odds_context_correction
+
+                            corr = apply_odds_context_correction(
+                                dc=dc or {},
+                                live_quotes=live_quotes,
+                                min_games=min_gm or 6,
+                            )
+                            if corr["rows"]:
+                                st.markdown("#### Live Football.com vs Market-Anchored DC Edge")
                                 st.dataframe(
-                                    pd.DataFrame(cmp_rows),
+                                    pd.DataFrame(corr["rows"]),
                                     use_container_width=True,
                                     hide_index=True,
                                 )
+                                st.caption(
+                                    "* `Mkt Fair %` marked with `*` uses an approx 5.5% margin discount (incomplete book). "
+                                    "`w` drops automatically on small samples or `≥12%` model-vs-market gaps."
+                                )
+                                if corr["escalate_context"]:
+                                    st.warning(
+                                        "⚠️ **HIDDEN_CONTEXT_RISK — Model & Market Strongly Disagree:**\n\n"
+                                        + "\n".join(f"- {a}" for a in corr["context_alerts"])
+                                    )
                             else:
-                                st.caption("Fetched quotes, but no matching 1X2 / O/U 2.5 / BTTS markets found.")
+                                st.caption(
+                                    "Fetched quotes, but no matching 1X2 / O/U 2.5 / BTTS markets found."
+                                )
                     c_cmp, c_mkt = st.columns([1.3, 1.0])
                     with c_cmp:
                         st.markdown("#### Venue-Split Comparison (Home at H vs Away at A)")

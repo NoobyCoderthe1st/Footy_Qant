@@ -1505,3 +1505,131 @@ def compute_venue_split_dixon_coles(
     }
 
 
+def apply_odds_context_correction(
+    dc: dict[str, Any],
+    live_quotes: list[Any],
+    min_games: int = 6,
+    disagreement_threshold: float = 0.12,
+) -> dict[str, Any]:
+    """
+    Market-anchored residual correction:
+      1. Strips bookmaker vig per market group to get Market Fair %.
+      2. Adaptively shrinks DC fair % toward Market Fair % based on sample size
+         and |DC - Market| disagreement gap.
+      3. Flags HIDDEN_CONTEXT_RISK when an unexplained gap >= disagreement_threshold.
+    """
+    if not dc or not live_quotes:
+        return {"rows": [], "context_alerts": [], "escalate_context": False}
+
+    # Base model weight by venue sample size
+    if min_games >= 8:
+        base_w = 0.35
+    elif min_games >= 5:
+        base_w = 0.25
+    else:
+        base_w = 0.15
+
+    fair_map = {
+        ("1X2", "1"): dc.get("p_home"),
+        ("1X2", "X"): dc.get("p_draw"),
+        ("1X2", "2"): dc.get("p_away"),
+        ("OVER/UNDER", "OVER 2.5"): dc.get("p_over25"),
+        ("OVER/UNDER", "UNDER 2.5"): dc.get("p_under25"),
+        ("BTTS", "YES"): dc.get("p_btts_yes"),
+        ("BTTS", "NO"): dc.get("p_btts_no"),
+    }
+
+    # Group raw quotes by canonical market so we can strip vig per market
+    grouped: dict[str, list[tuple[str, float, float]]] = {}
+    for q in live_quotes:
+        mkt_u = str(getattr(q, "market", "")).upper()
+        out_u = str(getattr(q, "outcome", "")).upper()
+        odds_v = float(getattr(q, "odds", 0.0) or 0.0)
+        if odds_v <= 1.01:
+            continue
+
+        if "1X2" in mkt_u and out_u in ("1", "X", "2"):
+            key = "1X2"
+        elif "OVER/UNDER" in mkt_u and out_u in ("OVER 2.5", "UNDER 2.5"):
+            key = "OVER/UNDER"
+        elif "BTTS" in mkt_u and out_u in ("YES", "NO"):
+            key = "BTTS"
+        else:
+            continue
+
+        grouped.setdefault(key, []).append((out_u, odds_v, 1.0 / odds_v))
+
+    rows: list[dict[str, Any]] = []
+    context_alerts: list[str] = []
+    escalate = False
+
+    for mkt_key, items in grouped.items():
+        # Expected full-book size: 3 for 1X2, 2 for O/U 2.5 and BTTS
+        expected_n = 3 if mkt_key == "1X2" else 2
+        imp_sum = sum(it[2] for it in items)
+        has_full_book = len(items) >= expected_n and imp_sum > 0
+
+        for out_u, odds_v, imp_p in items:
+            dc_p = fair_map.get((mkt_key, out_u))
+            if dc_p is None:
+                continue
+
+            # Multiplicative de-vig when full book is present; approx 5.5% margin otherwise
+            if has_full_book:
+                mkt_fair = imp_p / imp_sum
+                devig_tag = "exact"
+            else:
+                mkt_fair = max(0.01, min(0.99, imp_p / 1.055))
+                devig_tag = "approx"
+
+            gap = float(dc_p) - mkt_fair
+            abs_gap = abs(gap)
+
+            # Adaptive shrinkage: cut model weight in half on large unexplained gaps
+            if abs_gap >= disagreement_threshold:
+                w = base_w * 0.50
+                status = "HIDDEN_CONTEXT_RISK"
+                escalate = True
+                context_alerts.append(
+                    f"{mkt_key} {out_u}: DC {dc_p*100:.1f}% vs Mkt Fair {mkt_fair*100:.1f}% "
+                    f"({gap*100:+.1f}% gap) — check rotation/injuries/motivation."
+                )
+            else:
+                w = base_w
+                status = "OK"
+
+            blended_p = w * float(dc_p) + (1.0 - w) * mkt_fair
+            raw_edge = float(dc_p) - imp_p
+            corrected_edge = blended_p - imp_p
+
+            if status == "HIDDEN_CONTEXT_RISK":
+                verdict = "HOLD (Check Context)"
+            elif corrected_edge >= 0.02 and abs_gap < disagreement_threshold:
+                verdict = "REAL_EDGE"
+            elif corrected_edge > 0.0:
+                verdict = "LEAN_EDGE"
+            else:
+                verdict = "NO_VALUE"
+
+            rows.append(
+                {
+                    "Market": mkt_key,
+                    "Pick": out_u,
+                    "Live Odds": round(odds_v, 2),
+                    "Implied %": f"{imp_p*100:.1f}%",
+                    "Mkt Fair %": f"{mkt_fair*100:.1f}%{'*' if devig_tag == 'approx' else ''}",
+                    "DC Fair %": f"{dc_p*100:.1f}%",
+                    "Gap": f"{gap*100:+.1f}%",
+                    "Weight (w)": round(w, 2),
+                    "Blended %": f"{blended_p*100:.1f}%",
+                    "Raw Edge": f"{raw_edge*100:+.1f}%",
+                    "Corr. Edge": f"{corrected_edge*100:+.1f}%",
+                    "Verdict": verdict,
+                }
+            )
+
+    return {
+        "rows": rows,
+        "context_alerts": context_alerts,
+        "escalate_context": escalate,
+    }
