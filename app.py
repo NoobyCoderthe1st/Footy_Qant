@@ -2667,6 +2667,7 @@ with tab_rollover:
                                 dc=dc or {},
                                 live_quotes=live_quotes,
                                 min_games=min_gm or 6,
+                                h2h=h2h_info,
                             )
                             if corr["rows"]:
                                 st.markdown("#### Live Football.com vs Market-Anchored DC Edge")

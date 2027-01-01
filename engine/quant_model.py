@@ -1510,13 +1510,15 @@ def apply_odds_context_correction(
     live_quotes: list[Any],
     min_games: int = 6,
     disagreement_threshold: float = 0.12,
+    h2h: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """
-    Market-anchored residual correction:
+    Market-anchored residual correction with optional H2H Bayesian nudge:
       1. Strips bookmaker vig per market group to get Market Fair %.
-      2. Adaptively shrinks DC fair % toward Market Fair % based on sample size
-         and |DC - Market| disagreement gap.
-      3. Flags HIDDEN_CONTEXT_RISK when an unexplained gap >= disagreement_threshold.
+      2. Lightly nudges DC fair % with recent H2H (capped at ±8%, weighted by H2H sample).
+      3. Adaptively shrinks the H2H-adjusted model % toward Market Fair % based on
+         venue sample size and |Model - Market| disagreement gap.
+      4. Flags HIDDEN_CONTEXT_RISK when an unexplained gap >= disagreement_threshold.
     """
     if not dc or not live_quotes:
         return {"rows": [], "context_alerts": [], "escalate_context": False}
@@ -1528,6 +1530,29 @@ def apply_odds_context_correction(
         base_w = 0.25
     else:
         base_w = 0.15
+
+    # Build H2H implied rates if sample >= 3
+    h2h_n = int((h2h or {}).get("games") or 0)
+    h2h_rates: dict[tuple[str, str], float] = {}
+    if h2h and h2h_n >= 3:
+        if h2h_n >= 6:
+            w_h2h = 0.12
+        elif h2h_n >= 4:
+            w_h2h = 0.10
+        else:
+            w_h2h = 0.06
+
+        h2h_rates = {
+            ("1X2", "1"): float(h2h.get("home_wins", 0)) / h2h_n,
+            ("1X2", "X"): float(h2h.get("draws", 0)) / h2h_n,
+            ("1X2", "2"): float(h2h.get("away_wins", 0)) / h2h_n,
+            ("OVER/UNDER", "OVER 2.5"): float(h2h.get("over25_pct", 50)) / 100.0,
+            ("OVER/UNDER", "UNDER 2.5"): 1.0 - float(h2h.get("over25_pct", 50)) / 100.0,
+            ("BTTS", "YES"): float(h2h.get("btts_pct", 50)) / 100.0,
+            ("BTTS", "NO"): 1.0 - float(h2h.get("btts_pct", 50)) / 100.0,
+        }
+    else:
+        w_h2h = 0.0
 
     fair_map = {
         ("1X2", "1"): dc.get("p_home"),
@@ -1564,7 +1589,6 @@ def apply_odds_context_correction(
     escalate = False
 
     for mkt_key, items in grouped.items():
-        # Expected full-book size: 3 for 1X2, 2 for O/U 2.5 and BTTS
         expected_n = 3 if mkt_key == "1X2" else 2
         imp_sum = sum(it[2] for it in items)
         has_full_book = len(items) >= expected_n and imp_sum > 0
@@ -1574,6 +1598,18 @@ def apply_odds_context_correction(
             if dc_p is None:
                 continue
 
+            dc_f = float(dc_p)
+
+            # Light H2H nudge (capped at ±8% so old meetings can't hijack current form)
+            h2h_p = h2h_rates.get((mkt_key, out_u))
+            if h2h_p is not None and w_h2h > 0:
+                raw_nudge = w_h2h * (h2h_p - dc_f)
+                h2h_nudge = max(-0.08, min(0.08, raw_nudge))
+                adj_p = max(0.01, min(0.99, dc_f + h2h_nudge))
+            else:
+                h2h_nudge = 0.0
+                adj_p = dc_f
+
             # Multiplicative de-vig when full book is present; approx 5.5% margin otherwise
             if has_full_book:
                 mkt_fair = imp_p / imp_sum
@@ -1582,24 +1618,30 @@ def apply_odds_context_correction(
                 mkt_fair = max(0.01, min(0.99, imp_p / 1.055))
                 devig_tag = "approx"
 
-            gap = float(dc_p) - mkt_fair
+            gap = adj_p - mkt_fair
             abs_gap = abs(gap)
 
-            # Adaptive shrinkage: cut model weight in half on large unexplained gaps
+            # Check if H2H agrees with or fights the market relative to pure DC
+            dc_gap_abs = abs(dc_f - mkt_fair)
+            h2h_vs_mkt = ""
+            if h2h_nudge != 0.0:
+                h2h_vs_mkt = "Aligned" if abs_gap < dc_gap_abs else "Fights Mkt"
+
             if abs_gap >= disagreement_threshold:
                 w = base_w * 0.50
                 status = "HIDDEN_CONTEXT_RISK"
                 escalate = True
+                h2h_note = f" [H2H {h2h_nudge*100:+.1f}%: {h2h_vs_mkt}]" if h2h_vs_mkt else ""
                 context_alerts.append(
-                    f"{mkt_key} {out_u}: DC {dc_p*100:.1f}% vs Mkt Fair {mkt_fair*100:.1f}% "
-                    f"({gap*100:+.1f}% gap) — check rotation/injuries/motivation."
+                    f"{mkt_key} {out_u}: Model {adj_p*100:.1f}% vs Mkt Fair {mkt_fair*100:.1f}% "
+                    f"({gap*100:+.1f}% gap){h2h_note} — check rotation/injuries/motivation."
                 )
             else:
                 w = base_w
                 status = "OK"
 
-            blended_p = w * float(dc_p) + (1.0 - w) * mkt_fair
-            raw_edge = float(dc_p) - imp_p
+            blended_p = w * adj_p + (1.0 - w) * mkt_fair
+            raw_edge = adj_p - imp_p
             corrected_edge = blended_p - imp_p
 
             if status == "HIDDEN_CONTEXT_RISK":
@@ -1618,11 +1660,11 @@ def apply_odds_context_correction(
                     "Live Odds": round(odds_v, 2),
                     "Implied %": f"{imp_p*100:.1f}%",
                     "Mkt Fair %": f"{mkt_fair*100:.1f}%{'*' if devig_tag == 'approx' else ''}",
-                    "DC Fair %": f"{dc_p*100:.1f}%",
+                    "DC %": f"{dc_f*100:.1f}%",
+                    "H2H Nudge": f"{h2h_nudge*100:+.1f}%" if h2h_nudge != 0.0 else "—",
+                    "Adj %": f"{adj_p*100:.1f}%",
                     "Gap": f"{gap*100:+.1f}%",
-                    "Weight (w)": round(w, 2),
                     "Blended %": f"{blended_p*100:.1f}%",
-                    "Raw Edge": f"{raw_edge*100:+.1f}%",
                     "Corr. Edge": f"{corrected_edge*100:+.1f}%",
                     "Verdict": verdict,
                 }
