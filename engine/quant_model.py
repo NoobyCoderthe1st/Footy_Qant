@@ -989,34 +989,160 @@ def evaluate_tactical_matchup(
     away_profile: str,
     away_ga_per_game: Optional[float] = None,
     away_gf_per_game: Optional[float] = None,
+    home_ga_per_game: Optional[float] = None,
+    home_gf_per_game: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Maps (home_profile, away_profile) to allowed markets and fade warnings."""
-    if home_profile == "PROACTIVE" and away_profile == "FAILED_LOW_BLOCK":
+    """Maps all (home_profile, away_profile) matchups to scripts, allowed markets, and fades."""
+    h_gf = home_gf_per_game or 0.0
+    h_ga = home_ga_per_game or 0.0
+    a_gf = away_gf_per_game or 0.0
+    a_ga = away_ga_per_game or 0.0
+
+    # --- 1. HOME PROACTIVE ---
+    if home_profile == "PROACTIVE":
+        if away_profile == "FAILED_LOW_BLOCK":
+            return {
+                "script": "HOME_SIEGE",
+                "allowed_markets": ["HOME_WIN", "1X", "HOME_1UP", "OVER_1_5"],
+                "avoid_markets": ["BTTS_YES", "OVER_2_5"] if a_gf < 0.9 else [],
+                "note": "Proactive home side vs failed low-block visitor.",
+            }
+        if away_profile == "NEUTRAL":
+            if a_ga >= 1.50:
+                return {
+                    "script": "HOME_PRESSURE_VS_LEAKY_MIDBLOCK",
+                    "allowed_markets": ["HOME_WIN", "1X", "OVER_1_5"],
+                    "avoid_markets": ["BTTS_YES"] if a_gf < 0.9 else [],
+                    "note": "Proactive home side vs leaky visitor (possession >= 43%).",
+                }
+            if h_ga >= 1.30 and a_gf >= 1.10:
+                return {
+                    "script": "OPEN_HOME_LEAN_BTTS",
+                    "allowed_markets": ["BTTS_YES", "OVER_2_5", "1X"],
+                    "avoid_markets": ["UNDER_2_5"],
+                    "note": "Proactive home side concedes chances while visitor carries threat.",
+                }
+            return {
+                "script": "HOME_CONTROL_LEAN",
+                "allowed_markets": ["1X", "OVER_1_5"],
+                "avoid_markets": ["AWAY_WIN"],
+                "note": "Proactive home side holds territorial edge vs structured neutral visitor.",
+            }
+        if away_profile == "EFFECTIVE_LOW_BLOCK":
+            return {
+                "script": "STALEMATE_RISK",
+                "allowed_markets": ["UNDER_2_5", "1X"],
+                "avoid_markets": ["HOME_WIN", "OVER_2_5", "BTTS_YES"],
+                "note": "Visitor holds an effective low block; watch for 0-0 / 1-0 grind.",
+            }
+        if away_profile == "PROACTIVE":
+            if h_ga >= 1.10 and a_ga >= 1.10:
+                return {
+                    "script": "OPEN_SHOOTOUT",
+                    "allowed_markets": ["OVER_2_5", "BTTS_YES", "OVER_1_5"],
+                    "avoid_markets": ["UNDER_2_5", "DRAW"],
+                    "note": "Two proactive, open defenses — high transition volume expected.",
+                }
+            return {
+                "script": "TACTICAL_CHESS_MATCH",
+                "allowed_markets": ["BTTS_YES", "OVER_1_5"],
+                "avoid_markets": ["UNDER_1_5"],
+                "note": "Two proactive sides with relatively tight structures.",
+            }
+
+    # --- 2. AWAY PROACTIVE ---
+    if away_profile == "PROACTIVE":
+        if home_profile == "FAILED_LOW_BLOCK":
+            return {
+                "script": "AWAY_SIEGE",
+                "allowed_markets": ["AWAY_WIN", "X2", "AWAY_1UP", "OVER_1_5"],
+                "avoid_markets": ["BTTS_YES", "OVER_2_5"] if h_gf < 0.9 else [],
+                "note": "Proactive visitor vs failed low-block home side.",
+            }
+        if home_profile == "NEUTRAL":
+            if h_ga >= 1.50:
+                return {
+                    "script": "AWAY_PRESSURE_VS_LEAKY_MIDBLOCK",
+                    "allowed_markets": ["AWAY_WIN", "X2", "OVER_1_5"],
+                    "avoid_markets": ["BTTS_YES"] if h_gf < 0.9 else [],
+                    "note": "Proactive visitor vs leaky neutral home side.",
+                }
+            if a_ga >= 1.30 and h_gf >= 1.10:
+                return {
+                    "script": "OPEN_AWAY_LEAN_BTTS",
+                    "allowed_markets": ["BTTS_YES", "OVER_2_5", "X2"],
+                    "avoid_markets": ["UNDER_2_5"],
+                    "note": "Proactive visitor concedes chances while home side carries threat.",
+                }
+            return {
+                "script": "AWAY_CONTROL_LEAN",
+                "allowed_markets": ["X2", "OVER_1_5"],
+                "avoid_markets": ["HOME_WIN"],
+                "note": "Proactive visitor controls possession vs structured neutral host.",
+            }
+        if home_profile == "EFFECTIVE_LOW_BLOCK":
+            return {
+                "script": "HOME_BUS_STALEMATE_RISK",
+                "allowed_markets": ["UNDER_2_5", "X2"],
+                "avoid_markets": ["AWAY_WIN", "OVER_2_5", "BTTS_YES"],
+                "note": "Host holds an effective low block; watch for tight low-scoring match.",
+            }
+
+    # --- 3. LOW-BLOCK & LEAKY MATCHUPS ---
+    if home_profile == "EFFECTIVE_LOW_BLOCK" and away_profile == "EFFECTIVE_LOW_BLOCK":
         return {
-            "script": "HOME_SIEGE",
-            "allowed_markets": ["HOME_WIN", "1X", "HOME_1UP", "OVER_1_5"],
-            "avoid_markets": ["BTTS_YES", "OVER_2_5"] if (away_gf_per_game or 0.0) < 0.9 else [],
-            "note": "Proactive home side vs failed low-block visitor.",
+            "script": "DOUBLE_LOW_BLOCK_GRIND",
+            "allowed_markets": ["UNDER_2_5", "UNDER_1_5", "BTTS_NO"],
+            "avoid_markets": ["OVER_2_5", "BTTS_YES"],
+            "note": "Both sides defend deep effectively — strong under/cage-match profile.",
         }
 
-    if (
-        home_profile == "PROACTIVE"
-        and away_profile == "NEUTRAL"
-        and (away_ga_per_game or 0.0) >= 1.50
-    ):
+    if home_profile == "FAILED_LOW_BLOCK" and away_profile == "FAILED_LOW_BLOCK":
         return {
-            "script": "HOME_PRESSURE_VS_LEAKY_MIDBLOCK",
-            "allowed_markets": ["HOME_WIN", "1X", "OVER_1_5"],
-            "avoid_markets": ["BTTS_YES"] if (away_gf_per_game or 0.0) < 0.9 else [],
-            "note": "Proactive home side vs leaky visitor (possession >= 43%).",
+            "script": "CHAOTIC_LEAKY_DEFENSES",
+            "allowed_markets": ["OVER_2_5", "BTTS_YES", "OVER_1_5"],
+            "avoid_markets": ["UNDER_2_5", "BTTS_NO"],
+            "note": "Both deep blocks leak heavily — high variance, goals favored.",
         }
 
-    if home_profile == "PROACTIVE" and away_profile == "EFFECTIVE_LOW_BLOCK":
+    if home_profile == "EFFECTIVE_LOW_BLOCK" and h_ga < 1.10:
         return {
-            "script": "STALEMATE_RISK",
+            "script": "HOME_CONTAINMENT_EDGE",
             "allowed_markets": ["UNDER_2_5", "1X"],
-            "avoid_markets": ["HOME_WIN", "OVER_2_5", "BTTS_YES"],
-            "note": "Visitor holds an effective low block; watch for 0-0 / 1-0 grind.",
+            "avoid_markets": ["OVER_2_5", "AWAY_WIN"],
+            "note": "Host controls space well defensively against non-proactive visitor.",
+        }
+
+    if away_profile == "EFFECTIVE_LOW_BLOCK" and a_ga < 1.10:
+        return {
+            "script": "AWAY_CONTAINMENT_EDGE",
+            "allowed_markets": ["UNDER_2_5", "X2"],
+            "avoid_markets": ["OVER_2_5", "HOME_WIN"],
+            "note": "Visitor controls space well defensively against non-proactive host.",
+        }
+
+    if home_profile == "NEUTRAL" and away_profile == "FAILED_LOW_BLOCK" and a_ga >= 1.50:
+        return {
+            "script": "HOME_TRANSITION_EDGE",
+            "allowed_markets": ["1X", "OVER_1_5"],
+            "avoid_markets": ["AWAY_WIN"],
+            "note": "Balanced host facing a leaky failed low-block visitor.",
+        }
+
+    if home_profile == "FAILED_LOW_BLOCK" and away_profile == "NEUTRAL" and h_ga >= 1.50:
+        return {
+            "script": "AWAY_TRANSITION_EDGE",
+            "allowed_markets": ["X2", "OVER_1_5"],
+            "avoid_markets": ["HOME_WIN"],
+            "note": "Balanced visitor facing a leaky failed low-block host.",
+        }
+
+    if home_profile == "NEUTRAL" and away_profile == "NEUTRAL" and h_ga >= 1.40 and a_ga >= 1.40:
+        return {
+            "script": "NEUTRAL_OPEN_GAME",
+            "allowed_markets": ["OVER_1_5", "BTTS_YES"],
+            "avoid_markets": ["UNDER_1_5"],
+            "note": "Two neutral sides both conceding 1.4+ per game.",
         }
 
     return {

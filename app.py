@@ -1617,7 +1617,14 @@ with tab_analyze:
                 home_st, away_st = parse_forebet_match_html(html_text)
                 h_prof = classify_low_block_profile(home_st.possession_pct, home_st.gf_per_game, home_st.ga_per_game)
                 a_prof = classify_low_block_profile(away_st.possession_pct, away_st.gf_per_game, away_st.ga_per_game)
-                verdict = evaluate_tactical_matchup(h_prof, a_prof, away_st.ga_per_game, away_st.gf_per_game)
+                verdict = evaluate_tactical_matchup(
+                    h_prof,
+                    a_prof,
+                    away_st.ga_per_game,
+                    away_st.gf_per_game,
+                    home_st.ga_per_game,
+                    home_st.gf_per_game,
+                )
 
                 rich = parse_forebet_rich_html(html_text)
                 sig = evaluate_rich_forebet_signals(rich)
@@ -1656,10 +1663,20 @@ with tab_analyze:
                     a_prof,
                     f"GF {away_st.gf_per_game} | GA {away_st.ga_per_game} | Poss {away_st.possession_pct}%",
                 )
-                st.success(
-                    f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
-                    f"{verdict['note']}"
-                )
+                if verdict["script"] != "NO_EDGE":
+                    st.success(
+                        f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
+                        f"{verdict['note']}"
+                    )
+                elif brief["action"] in ("PLAY", "LEAN"):
+                    st.info(
+                        f"Base Profile: **NO_EDGE** ({h_prof} vs {a_prof}), overridden by Rich Signals above."
+                    )
+                else:
+                    st.warning(
+                        f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
+                        f"{verdict['note']}"
+                    )
                 if verdict["avoid_markets"]:
                     st.warning(f"Avoid: {', '.join(verdict['avoid_markets'])}")
 
@@ -2395,7 +2412,14 @@ with tab_rollover:
         home_st, away_st = parse_forebet_match_html(html_text)
         h_prof = classify_low_block_profile(home_st.possession_pct, home_st.gf_per_game, home_st.ga_per_game)
         a_prof = classify_low_block_profile(away_st.possession_pct, away_st.gf_per_game, away_st.ga_per_game)
-        verdict = evaluate_tactical_matchup(h_prof, a_prof, away_st.ga_per_game, away_st.gf_per_game)
+        verdict = evaluate_tactical_matchup(
+            h_prof,
+            a_prof,
+            away_st.ga_per_game,
+            away_st.gf_per_game,
+            home_st.ga_per_game,
+            home_st.gf_per_game,
+        )
 
         rich = parse_forebet_rich_html(html_text)
         sig = evaluate_rich_forebet_signals(rich)
@@ -2434,10 +2458,20 @@ with tab_rollover:
             a_prof,
             f"GF {away_st.gf_per_game} | GA {away_st.ga_per_game} | Poss {away_st.possession_pct}%",
         )
-        st.success(
-            f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
-            f"{verdict['note']}"
-        )
+        if verdict["script"] != "NO_EDGE":
+            st.success(
+                f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
+                f"{verdict['note']}"
+            )
+        elif brief["action"] in ("PLAY", "LEAN"):
+            st.info(
+                f"Base Profile: **NO_EDGE** ({h_prof} vs {a_prof}), overridden by Rich Signals above."
+            )
+        else:
+            st.warning(
+                f"Script: **{verdict['script']}** — Allowed: {', '.join(verdict['allowed_markets']) or 'Skip'} | "
+                f"{verdict['note']}"
+            )
         if verdict["avoid_markets"]:
             st.warning(f"Avoid: {', '.join(verdict['avoid_markets'])}")
 
