@@ -2476,6 +2476,46 @@ with tab_rollover:
             st.warning(f"Avoid: {', '.join(verdict['avoid_markets'])}")
 
         c_cmp, c_mkt = st.columns([1.3, 1.0])
+        from engine.quant_model import compute_venue_split_dixon_coles
+
+        dc = compute_venue_split_dixon_coles(
+            home_gf=float(home_st.gf_per_game or 1.35),
+            home_ga=float(home_st.ga_per_game or 1.35),
+            away_gf=float(away_st.gf_per_game or 1.35),
+            away_ga=float(away_st.ga_per_game or 1.35),
+            home_games=int(getattr(home_st, "games", 6) or 6),
+            away_games=int(getattr(away_st, "games", 6) or 6),
+        )
+        if dc:
+            st.markdown("#### Venue-Split Dixon-Coles Projection (Shrunk for Small Samples)")
+            dc1, dc2, dc3, dc4 = st.columns(4)
+            dc1.metric("Venue xG (H / A)", f"{dc['lambda_home']} – {dc['lambda_away']}", f"Total {dc['total_xg']}")
+            dc2.metric("1X2 Fair %", f"{dc['p_home']*100:.0f}% / {dc['p_draw']*100:.0f}% / {dc['p_away']*100:.0f}%")
+            dc3.metric("O/U 2.5 Fair %", f"O {dc['p_over25']*100:.0f}% | U {dc['p_under25']*100:.0f}%")
+            dc4.metric("BTTS Fair %", f"Y {dc['p_btts_yes']*100:.0f}% | N {dc['p_btts_no']*100:.0f}%")
+
+            sc_line = " | ".join(f"**{sc}** ({pct}%)" for sc, pct in dc["top_scorelines"])
+            st.caption(f"Top 5 Exact Scorelines: {sc_line}")
+        from engine.quant_model import compute_venue_split_dixon_coles
+
+        dc = compute_venue_split_dixon_coles(
+            home_gf=float(home_st.gf_per_game or 1.35),
+            home_ga=float(home_st.ga_per_game or 1.35),
+            away_gf=float(away_st.gf_per_game or 1.35),
+            away_ga=float(away_st.ga_per_game or 1.35),
+            home_games=int(getattr(home_st, "games", 6) or 6),
+            away_games=int(getattr(away_st, "games", 6) or 6),
+        )
+        if dc:
+            st.markdown("#### Venue-Split Dixon-Coles Projection (Shrunk for Small Samples)")
+            dc1, dc2, dc3, dc4 = st.columns(4)
+            dc1.metric("Venue xG (H / A)", f"{dc['lambda_home']} – {dc['lambda_away']}", f"Total {dc['total_xg']}")
+            dc2.metric("1X2 Fair %", f"{dc['p_home']*100:.0f}% / {dc['p_draw']*100:.0f}% / {dc['p_away']*100:.0f}%")
+            dc3.metric("O/U 2.5 Fair %", f"O {dc['p_over25']*100:.0f}% | U {dc['p_under25']*100:.0f}%")
+            dc4.metric("BTTS Fair %", f"Y {dc['p_btts_yes']*100:.0f}% | N {dc['p_btts_no']*100:.0f}%")
+
+            sc_line = " | ".join(f"**{sc}** ({pct}%)" for sc, pct in dc["top_scorelines"])
+            st.caption(f"Top 5 Exact Scorelines: {sc_line}")
         with c_cmp:
             st.markdown("#### Venue-Split Comparison (Home at H vs Away at A)")
             if sig.get("comparison"):

@@ -1412,3 +1412,96 @@ def build_analyst_brief(
         "red_flags": red_flags,
         "avoid": list(dict.fromkeys(avoid)),
     }
+
+
+def _poisson_pmf(k: int, lam: float) -> float:
+    return (lam ** k) * math.exp(-lam) / math.factorial(k)
+
+
+def _dc_tau(x: int, y: int, lam_h: float, lam_a: float, rho: float = -0.06) -> float:
+    """Dixon-Coles low-score correlation adjustment."""
+    if x == 0 and y == 0:
+        return 1.0 - (lam_h * lam_a * rho)
+    if x == 0 and y == 1:
+        return 1.0 + (lam_h * rho)
+    if x == 1 and y == 0:
+        return 1.0 + (lam_a * rho)
+    if x == 1 and y == 1:
+        return 1.0 - rho
+    return 1.0
+
+
+def compute_venue_split_dixon_coles(
+    home_gf: float,
+    home_ga: float,
+    away_gf: float,
+    away_ga: float,
+    home_games: int = 6,
+    away_games: int = 6,
+    league_avg_goals: float = 1.35,
+    prior_weight: float = 3.0,
+    rho: float = -0.06,
+    max_goals: int = 7,
+) -> dict[str, Any]:
+    """
+    Computes a venue-split Dixon-Coles scoreline matrix with Bayesian shrinkage
+    toward league_avg_goals for small sample sizes.
+    """
+    # Shrink small venue samples toward league average
+    h_gf_s = (home_gf * home_games + league_avg_goals * prior_weight) / (home_games + prior_weight)
+    h_ga_s = (home_ga * home_games + league_avg_goals * prior_weight) / (home_games + prior_weight)
+    a_gf_s = (away_gf * away_games + league_avg_goals * prior_weight) / (away_games + prior_weight)
+    a_ga_s = (away_ga * away_games + league_avg_goals * prior_weight) / (away_games + prior_weight)
+
+    # Expected goals (geometric blend of attack vs opponent defense)
+    lam_h = max(0.25, min(4.2, math.sqrt(max(0.05, h_gf_s) * max(0.05, a_ga_s))))
+    lam_a = max(0.20, min(3.8, math.sqrt(max(0.05, a_gf_s) * max(0.05, h_ga_s))))
+
+    matrix: list[tuple[str, float]] = []
+    p1 = px = p2 = p_over25 = p_btts = 0.0
+    total_mass = 0.0
+
+    for x in range(max_goals + 1):
+        for y in range(max_goals + 1):
+            p = (
+                _poisson_pmf(x, lam_h)
+                * _poisson_pmf(y, lam_a)
+                * max(0.0, _dc_tau(x, y, lam_h, lam_a, rho=rho))
+            )
+            total_mass += p
+            matrix.append((f"{x}-{y}", p))
+
+    if total_mass <= 0:
+        return {}
+
+    norm_matrix = [(sc, p / total_mass) for sc, p in matrix]
+    for sc, p in norm_matrix:
+        hx, ay = map(int, sc.split("-"))
+        if hx > ay:
+            p1 += p
+        elif hx == ay:
+            px += p
+        else:
+            p2 += p
+        if hx + ay >= 3:
+            p_over25 += p
+        if hx >= 1 and ay >= 1:
+            p_btts += p
+
+    top_scores = sorted(norm_matrix, key=lambda kv: -kv[1])[:5]
+
+    return {
+        "lambda_home": round(lam_h, 2),
+        "lambda_away": round(lam_a, 2),
+        "total_xg": round(lam_h + lam_a, 2),
+        "p_home": round(p1, 4),
+        "p_draw": round(px, 4),
+        "p_away": round(p2, 4),
+        "p_over25": round(p_over25, 4),
+        "p_under25": round(1.0 - p_over25, 4),
+        "p_btts_yes": round(p_btts, 4),
+        "p_btts_no": round(1.0 - p_btts, 4),
+        "top_scorelines": [(sc, round(p * 100.0, 1)) for sc, p in top_scores],
+    }
+
+
