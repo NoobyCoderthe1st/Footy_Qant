@@ -2302,39 +2302,44 @@ with tab_rollover:
         cands = [c for c in cands if c.league_brier is not None]
 
     @st.cache_data(ttl=300, show_spinner=False)
-    def _load_pred_scores(date_str: str) -> dict[str, str]:
+    def _load_pred_meta(date_str: str) -> dict[str, tuple[str, float]]:
         with sqlite3.connect("data/footy_quant.db") as con:
             rows = con.execute(
-                "SELECT match_id, predicted_score FROM forebet_benchmarks WHERE match_date = ?",
+                "SELECT match_id, predicted_score, avg_goals FROM forebet_benchmarks WHERE match_date = ?",
                 (date_str,),
             ).fetchall()
-        return {str(mid): str(ps or "") for mid, ps in rows}
+        return {str(mid): (str(ps or ""), float(ag or 0.0)) for mid, ps, ag in rows}
 
-    pred_score_map = _load_pred_scores(rb_date)
+    pred_meta_map = _load_pred_meta(rb_date)
 
     def _margin_signal_badge(cand: Any) -> str:
-        ps = str(getattr(cand, "predicted_score", "") or pred_score_map.get(str(getattr(cand, "match_id", "")), ""))
+        mid = str(getattr(cand, "match_id", ""))
+        ps_meta, ag_meta = pred_meta_map.get(mid, ("", 0.0))
+        ps = str(getattr(cand, "predicted_score", "") or ps_meta)
+        badges: list[str] = []
+
+        if ag_meta >= 3.20:
+            badges.append("🔥 HI-GOALS (O1.5 83% / O2.5 65%)")
+
         m = re.search(r"(\d+)\s*[-:]\s*(\d+)", ps)
-        if not m:
-            return "—"
-        ph, pa = int(m.group(1)), int(m.group(2))
-        if ph - pa < 2:
-            return "—"
+        if m:
+            ph, pa = int(m.group(1)), int(m.group(2))
+            if ph - pa >= 2:
+                pick_u = str(getattr(cand, "pick", "") or "").upper()
+                o1 = getattr(cand, "odds_1", None) or getattr(cand, "implied_odds", None)
+                if pick_u in ("1", "HOME") and o1 is not None:
+                    o_val = float(o1)
+                    if 1.01 < o_val < 1.35:
+                        badges.append("🟢 ANCHOR (O1.5 / 1)")
+                    elif 1.60 <= o_val < 2.50:
+                        badges.append("🔴 TRAP (Skip 1)")
+                    else:
+                        badges.append(f"H+{ph - pa}")
+                else:
+                    badges.append(f"H+{ph - pa}")
 
-        pick_u = str(getattr(cand, "pick", "") or "").upper()
-        if pick_u not in ("1", "HOME"):
-            return f"H+{ph - pa}"
-
-        o1 = getattr(cand, "odds_1", None) or getattr(cand, "implied_odds", None)
-        if o1 is None:
-            return f"H+{ph - pa}"
-        o_val = float(o1)
-        if 1.01 < o_val < 1.35:
-            return "🟢 ANCHOR (O1.5 / 1)"
-        if 1.60 <= o_val < 2.50:
-            return "🔴 TRAP (Skip 1)"
-        return f"H+{ph - pa}"
-
+        return " | ".join(badges) if badges else "—"
+        
     if rb_hide_traps:
         cands = [c for c in cands if "TRAP" not in _margin_signal_badge(c)]
 
