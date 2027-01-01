@@ -28,22 +28,6 @@ class ForebetOURow:
     kickoff_raw: str
     prob_under_25: float
     prob_over_25: float
-    pred: str              # "Under" or "Over"
-    avg_goals: Optional[float]
-    odds: Optional[float]  # Coef. for the predicted side
-    ft_score: Optional[str]
-
-
-@dataclass(frozen=True)
-class ForebetOURow:
-    match_id: str
-    match_date: str
-    league_tag: str
-    home: str
-    away: str
-    kickoff_raw: str
-    prob_under_25: float
-    prob_over_25: float
     pred: str                      # "Under" or "Over"
     avg_goals: Optional[float]
     odds: Optional[float]          # Coef. for predicted side
@@ -170,7 +154,7 @@ def parse_forebet_ou_html(html: str, match_date: str) -> list[ForebetOURow]:
     return rows
 
 
-def _to_float(val: object) -> Optional[float]:
+def _to_float(val: Any) -> Optional[float]:
     if val in (None, "", "-"):
         return None
     try:

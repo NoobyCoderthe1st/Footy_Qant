@@ -1,12 +1,7 @@
-
 from typing import Any, Optional
-from data.storage import load_forebet_benchmarks
-from engine.forebet_eval import evaluate_forebet_benchmarks
 from dataclasses import dataclass
 from itertools import combinations
-from typing import Optional
 
-from engine.forebet_eval import evaluate_forebet_benchmarks
 from data.storage import load_forebet_benchmarks, load_forebet_ou_benchmarks
 from engine.forebet_eval import (
     evaluate_forebet_benchmarks,
@@ -102,7 +97,7 @@ def _calibrate_prob(raw_p: float, bucket_rates: dict[int, float], shrink: float 
 
 import time
 
-_STATS_CACHE: dict[str, tuple[float, object, dict[int, float]]] = {}
+_STATS_CACHE: dict[str, tuple[float, Any, dict[int, float]]] = {}
 _STATS_CACHE_TTL_SEC = 300.0  # 5 minutes
 
 

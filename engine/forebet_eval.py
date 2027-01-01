@@ -52,17 +52,18 @@ def evaluate_forebet_benchmarks(
     for r in rows:
         actual = _parse_score(r.get("actual_score") or "")
         p1, px, p2 = r.get("prob_1"), r.get("prob_x"), r.get("prob_2")
-        if actual is None or None in (p1, px, p2):
+        if actual is None or p1 is None or px is None or p2 is None:
             continue
 
+        p1_f, px_f, p2_f = float(p1), float(px), float(p2)
         # Normalize just in case rounding makes sum != 1.0
-        total_p = float(p1) + float(px) + float(p2)
+        total_p = p1_f + px_f + p2_f
         if total_p <= 0:
             continue
         probs = {
-            "1": float(p1) / total_p,
-            "X": float(px) / total_p,
-            "2": float(p2) / total_p,
+            "1": p1_f / total_p,
+            "X": px_f / total_p,
+            "2": p2_f / total_p,
         }
 
         h, a = actual
