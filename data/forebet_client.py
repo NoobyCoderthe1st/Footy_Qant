@@ -543,53 +543,58 @@ def fetch_forebet_all(date_str: str) -> list[ForebetRow]:
 
 def parse_forebet_h2h(html_text: str, home_name: str = "", away_name: str = "") -> dict[str, Any]:
     """
-    Lightweight, defensive parser for recent Head-to-Head (H2H) results from a saved
-    Forebet match HTML page. Returns summary stats + a bogey_team flag if one side
-    dominates recent meetings.
+    Parser for Forebet's Head-to-Head section:
+      div.moduletable > div.mptlt ("Head to head") + div.st_scrblock > div.st_rmain
+    Includes match date (DD/MM/YYYY) alongside each score.
     """
     try:
         from bs4 import BeautifulSoup
     except ImportError:
-        return {"games": 0, "summary": "", "warnings": []}
+        return {"games": 0, "summary": "", "warnings": [], "meetings": []}
 
     soup = BeautifulSoup(html_text, "html.parser")
     score_re = re.compile(r"\b(\d{1,2})\s*[-:]\s*(\d{1,2})\b")
+    date_re = re.compile(r"\b(\d{2}/\d{2})\s*/?\s*(\d{4})\b")
 
-    # Narrow down to the H2H container if present
-    h2h_rows = []
-    for el in soup.find_all(["h2", "h3", "div", "span"]):
-        txt = el.get_text(" ", strip=True).lower()
-        if "head to head" in txt or txt == "h2h" or "last meetings" in txt:
-            parent = el.find_parent(["div", "section", "table"]) or soup
-            h2h_rows = parent.find_all(["tr", "div"], class_=re.compile(r"rcnt|row|h2h|match", re.I))
-            if not h2h_rows:
-                h2h_rows = parent.find_all("tr")
-            if h2h_rows:
-                break
+    h2h_container = None
+    for title_div in soup.find_all("div", class_="mptlt"):
+        if "head to head" in title_div.get_text(" ", strip=True).lower():
+            module = title_div.find_parent("div", class_="moduletable")
+            if module is not None:
+                h2h_container = module.find("div", class_="st_rmain") or module.find(
+                    "div", class_="st_scrblock"
+                )
+            break
 
-    if not h2h_rows:
-        return {"games": 0, "summary": "", "warnings": []}
+    if h2h_container is None:
+        return {"games": 0, "summary": "", "warnings": [], "meetings": []}
+
+    candidate_rows = h2h_container.find_all("div", recursive=False)
+    if not candidate_rows:
+        candidate_rows = h2h_container.find_all(["div", "tr"])
 
     h_wins = draws = a_wins = total_goals = btts_cnt = over25_cnt = 0
     recent_scores: list[str] = []
+    meetings: list[dict[str, str]] = []
     h_tok = home_name.lower().split()[0] if home_name.strip() else ""
     a_tok = away_name.lower().split()[0] if away_name.strip() else ""
 
-    for row in h2h_rows:
+    for row in candidate_rows:
         row_txt = row.get_text(" ", strip=True)
-        m = score_re.search(row_txt)
+        # Strip parenthesized halftime scores like "(0 - 0)" so we only read FT score
+        ft_txt = re.sub(r"\([^)]*\)", "", row_txt)
+        m = score_re.search(ft_txt)
         if not m:
             continue
+
         g1, g2 = int(m.group(1)), int(m.group(2))
         if g1 > 12 or g2 > 12:
             continue
 
-        row_l = row_txt.lower()
-        # Only count rows that look like an actual meeting between these two clubs
-        if h_tok and a_tok and (h_tok not in row_l or a_tok not in row_l):
-            continue
+        dm = date_re.search(ft_txt)
+        match_date = f"{dm.group(1)}/{dm.group(2)}" if dm else ""
 
-        # Determine whether the current home team is listed first in this H2H row
+        row_l = ft_txt.lower()
         h_pos = row_l.find(h_tok) if h_tok else -1
         a_pos = row_l.find(a_tok) if a_tok else -1
         if h_pos != -1 and a_pos != -1 and h_pos > a_pos:
@@ -611,26 +616,29 @@ def parse_forebet_h2h(html_text: str, home_name: str = "", away_name: str = "") 
         if hg >= 1 and ag >= 1:
             btts_cnt += 1
 
-        recent_scores.append(f"{hg}-{ag}")
+        score_str = f"{hg}-{ag}"
+        recent_scores.append(f"{score_str} ({match_date})" if match_date else score_str)
+        meetings.append({"date": match_date, "score": score_str})
         if len(recent_scores) >= 6:
             break
 
     n = len(recent_scores)
     if n == 0:
-        return {"games": 0, "summary": "", "warnings": []}
+        return {"games": 0, "summary": "", "warnings": [], "meetings": []}
 
     avg_goals = round(total_goals / n, 2)
     over25_pct = round((over25_cnt / n) * 100)
     btts_pct = round((btts_cnt / n) * 100)
+    scores_only = [mt["score"] for mt in meetings]
 
     warnings: list[str] = []
     if n >= 3 and a_wins >= 3 and (a_wins / n) >= 0.60:
         warnings.append(
-            f"BOGEY_TEAM (Away): Visitor won {a_wins} of last {n} H2H meetings ({', '.join(recent_scores)})."
+            f"BOGEY_TEAM (Away): Visitor won {a_wins} of last {n} H2H meetings ({', '.join(scores_only)})."
         )
     elif n >= 3 and h_wins >= 3 and (h_wins / n) >= 0.60:
         warnings.append(
-            f"H2H_DOMINANCE (Home): Host won {h_wins} of last {n} H2H meetings ({', '.join(recent_scores)})."
+            f"H2H_DOMINANCE (Home): Host won {h_wins} of last {n} H2H meetings ({', '.join(scores_only)})."
         )
 
     if n >= 4 and avg_goals <= 1.75:
@@ -647,10 +655,12 @@ def parse_forebet_h2h(html_text: str, home_name: str = "", away_name: str = "") 
         "over25_pct": over25_pct,
         "btts_pct": btts_pct,
         "recent_scores": recent_scores,
+        "meetings": meetings,
         "summary": (
-            f"Last {n} H2H: {h_wins}W–{draws}D–{a_wins}L (from Home POV) | "
-            f"Avg {avg_goals} goals | O2.5 {over25_pct}% | BTTS {btts_pct}% "
-            f"({', '.join(recent_scores)})"
+            f"Last {n} H2H: {h_wins}W–{draws}D–{a_wins}L (Home POV) | "
+            f"Avg {avg_goals} goals | O2.5 {over25_pct}% | BTTS {btts_pct}% | "
+            f"{', '.join(recent_scores)}"
         ),
         "warnings": warnings,
     }
+
