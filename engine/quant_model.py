@@ -1414,10 +1414,6 @@ def build_analyst_brief(
     }
 
 
-def _poisson_pmf(k: int, lam: float) -> float:
-    return (lam ** k) * math.exp(-lam) / math.factorial(k)
-
-
 def _dc_tau(x: int, y: int, lam_h: float, lam_a: float, rho: float = -0.06) -> float:
     """Dixon-Coles low-score correlation adjustment."""
     if x == 0 and y == 0:
