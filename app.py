@@ -2,6 +2,7 @@ import json
 import os
 import pandas as pd
 import streamlit as st
+import re
 
 from data.storage import load_tactical_checks
 from engine.quant_model import build_analyst_brief
@@ -2436,13 +2437,28 @@ with tab_rollover:
                 rich = parse_forebet_rich_html(html_text)
                 sig = evaluate_rich_forebet_signals(rich)
                 brief = build_analyst_brief(rich, h_prof, a_prof, verdict, sig)
+                h_gm = int(getattr(home_st, "games", 0) or 0)
+                a_gm = int(getattr(away_st, "games", 0) or 0)
+                if h_gm == 0 and a_gm == 0:
+                    for row in sig.get("comparison") or []:
+                        if "sample" in str(row.get("Metric", "")).lower():
+                            vals = [str(v) for k, v in row.items() if k != "Metric"]
+                            if len(vals) >= 2:
+                                mh = re.search(r"\d+", vals[0])
+                                ma = re.search(r"\d+", vals[1])
+                                if mh:
+                                    h_gm = int(mh.group())
+                                if ma:
+                                    a_gm = int(ma.group())
+                            break
+
                 dc = compute_venue_split_dixon_coles(
                     home_gf=float(home_st.gf_per_game or 1.35),
                     home_ga=float(home_st.ga_per_game or 1.35),
                     away_gf=float(away_st.gf_per_game or 1.35),
                     away_ga=float(away_st.ga_per_game or 1.35),
-                    home_games=int(getattr(home_st, "games", 6) or 6),
-                    away_games=int(getattr(away_st, "games", 6) or 6),
+                    home_games=h_gm or 6,
+                    away_games=a_gm or 6,
                 )
 
                 h_name = getattr(rich, "home_team", None) or getattr(home_st, "team", None) or ""
@@ -2549,6 +2565,29 @@ with tab_rollover:
                     for w in verdict.get("warnings", []):
                         st.warning(w)
 
+                    h_gm = int(getattr(home_st, "games", 0) or 0)
+                    a_gm = int(getattr(away_st, "games", 0) or 0)
+                    if h_gm == 0 and a_gm == 0:
+                        for row in sig.get("comparison") or []:
+                            if "sample" in str(row.get("Metric", "")).lower():
+                                vals = [str(v) for k, v in row.items() if k != "Metric"]
+                                if len(vals) >= 2:
+                                    mh = re.search(r"\d+", vals[0])
+                                    ma = re.search(r"\d+", vals[1])
+                                    if mh:
+                                        h_gm = int(mh.group())
+                                    if ma:
+                                        a_gm = int(ma.group())
+                                break
+                    min_gm = min(h_gm, a_gm)
+                    if min_gm >= 8:
+                        conf_badge = f"🟢 High Confidence ({h_gm} H / {a_gm} A games)"
+                    elif min_gm >= 5:
+                        conf_badge = f"🟡 Medium Confidence ({h_gm} H / {a_gm} A games)"
+                    else:
+                        conf_badge = f"🔴 Small Sample ({h_gm} H / {a_gm} A games — heavily shrunk)"
+                    st.caption(f"**Sample Size:** {conf_badge}")
+
                     m1, m2 = st.columns(2)
                     m1.metric(
                         "Home Profile",
@@ -2580,7 +2619,78 @@ with tab_rollover:
 
                     if t_verdict["avoid_markets"]:
                         st.warning(f"Avoid: {', '.join(t_verdict['avoid_markets'])}")
+                    # 1a. Contradiction / In-Play Override Callout
+                    flag_set = set(str(f).upper() for f in (verdict.get("flags") or []))
+                    has_2h_collapse = any("2H_COLLAPSE" in f for f in flag_set)
+                    has_low_ht1 = any("LOW_EVENT_HT1" in f for f in flag_set)
+                    if brief.get("action") == "PASS" and has_2h_collapse and has_low_ht1:
+                        st.warning(
+                            "⚡ **Tactical Override / Live Angle:** Pre-match reads **PASS**, "
+                            "but signals show **LOW_EVENT_HT1 + 2H_COLLAPSE**. "
+                            "In-Play Watch: *Late goal / 2H Over / 2H Home Goal* if still 0–0 at halftime."
+                        )
 
+                    # 1b. Live Football.com Odds Cross-Check
+                    if " vs " in it["label"]:
+                        h_lbl, a_lbl = [p.strip() for p in it["label"].split(" vs ", 1)]
+                        btn_key = f"tc_live_odds_{idx}_{it['filename']}"
+                        cache_key = f"tc_live_quotes_{it['label']}"
+                        if st.button(f"Compare vs Live Football.com Odds ({it['label']})", key=btn_key):
+                            with st.spinner("Fetching live Football.com quotes..."):
+                                try:
+                                    live_q = fetch_match_quotes(h_lbl, a_lbl)
+                                    st.session_state[cache_key] = live_q
+                                except Exception as exc:
+                                    st.error(f"Live odds lookup failed: {exc}")
+
+                        live_quotes = st.session_state.get(cache_key)
+                        if live_quotes:
+                            dc_ref = dc or {}
+                            fair_map = {
+                                ("1X2", "1"): dc_ref.get("p_home"),
+                                ("1X2", "X"): dc_ref.get("p_draw"),
+                                ("1X2", "2"): dc_ref.get("p_away"),
+                                ("OVER/UNDER", "OVER 2.5"): dc_ref.get("p_over25"),
+                                ("OVER/UNDER", "UNDER 2.5"): dc_ref.get("p_under25"),
+                                ("BTTS", "YES"): dc_ref.get("p_btts_yes"),
+                                ("BTTS", "NO"): dc_ref.get("p_btts_no"),
+                            }
+                            cmp_rows = []
+                            for q in live_quotes:
+                                mkt_u = str(getattr(q, "market", "")).upper()
+                                out_u = str(getattr(q, "outcome", "")).upper()
+                                odds_v = float(getattr(q, "odds", 0) or 0)
+                                if odds_v <= 1.01:
+                                    continue
+                                fair_p = None
+                                if "1X2" in mkt_u and out_u in ("1", "X", "2"):
+                                    fair_p = fair_map.get(("1X2", out_u))
+                                elif "OVER/UNDER" in mkt_u and out_u in ("OVER 2.5", "UNDER 2.5"):
+                                    fair_p = fair_map.get(("OVER/UNDER", out_u))
+                                elif "BTTS" in mkt_u and out_u in ("YES", "NO"):
+                                    fair_p = fair_map.get(("BTTS", out_u))
+                                if fair_p is not None:
+                                    imp_p = 1.0 / odds_v
+                                    edge = fair_p - imp_p
+                                    cmp_rows.append(
+                                        {
+                                            "Market": mkt_u,
+                                            "Pick": out_u,
+                                            "Live Odds": round(odds_v, 2),
+                                            "Implied %": f"{imp_p*100:.1f}%",
+                                            "DC Fair %": f"{fair_p*100:.1f}%",
+                                            "Real Edge": f"{edge*100:+.1f}%",
+                                        }
+                                    )
+                            if cmp_rows:
+                                st.markdown("#### Live Football.com vs Venue-Split DC Edge")
+                                st.dataframe(
+                                    pd.DataFrame(cmp_rows),
+                                    use_container_width=True,
+                                    hide_index=True,
+                                )
+                            else:
+                                st.caption("Fetched quotes, but no matching 1X2 / O/U 2.5 / BTTS markets found.")
                     c_cmp, c_mkt = st.columns([1.3, 1.0])
                     with c_cmp:
                         st.markdown("#### Venue-Split Comparison (Home at H vs Away at A)")
@@ -2625,6 +2735,28 @@ with tab_rollover:
                             f"**{sc}** ({pct}%)" for sc, pct in dc["top_scorelines"]
                         )
                         st.caption(f"Top 5 Exact Scorelines: {sc_line}")
+
+                    # Normalized 5-driver visual comparison (Home at H vs Away at A)
+                    if dc:
+                        h_poss = float(getattr(home_st, "possession_pct", 50.0) or 50.0)
+                        a_poss = float(getattr(away_st, "possession_pct", 50.0) or 50.0)
+                        chart_df = pd.DataFrame(
+                            {
+                                "Driver": ["GF/gm (×20)", "GA/gm (×20)", "Possession %"],
+                                "Home (at H)": [
+                                    round(float(home_st.gf_per_game or 0.0) * 20, 1),
+                                    round(float(home_st.ga_per_game or 0.0) * 20, 1),
+                                    round(h_poss, 1),
+                                ],
+                                "Away (at A)": [
+                                    round(float(away_st.gf_per_game or 0.0) * 20, 1),
+                                    round(float(away_st.ga_per_game or 0.0) * 20, 1),
+                                    round(a_poss, 1),
+                                ],
+                            }
+                        ).set_index("Driver")
+                        st.markdown("#### Core Profile Comparison (Home at H vs Away at A)")
+                        st.bar_chart(chart_df, horizontal=True)
 
 
     logged_tcs = load_tactical_checks(limit=100)
