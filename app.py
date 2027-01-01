@@ -3,6 +3,7 @@ import os
 import pandas as pd
 import streamlit as st
 import re
+import sqlite3
 
 from data.forebet_client import parse_forebet_h2h
 from data.storage import load_tactical_checks
@@ -2253,6 +2254,12 @@ with tab_rollover:
         key="rb_known_only",
     )
 
+    rb_hide_traps = st.checkbox(
+        "Hide Mid-Price Traps (pred H-A ≥ 2 with 1X2 odds 1.60–2.50)",
+        value=True,
+        key="rb_hide_traps",
+    )
+
     if st.button(f"Sync {rb_date} Forebet Slate into DB", key="rb_sync_btn"):
         with st.spinner(f"Fetching Forebet 1X2 + O/U 2.5 JSON for {rb_date}..."):
             try:
@@ -2294,6 +2301,43 @@ with tab_rollover:
     if rb_known_only:
         cands = [c for c in cands if c.league_brier is not None]
 
+    @st.cache_data(ttl=300, show_spinner=False)
+    def _load_pred_scores(date_str: str) -> dict[str, str]:
+        with sqlite3.connect("data/footy_quant.db") as con:
+            rows = con.execute(
+                "SELECT match_id, predicted_score FROM forebet_benchmarks WHERE match_date = ?",
+                (date_str,),
+            ).fetchall()
+        return {str(mid): str(ps or "") for mid, ps in rows}
+
+    pred_score_map = _load_pred_scores(rb_date)
+
+    def _margin_signal_badge(cand: Any) -> str:
+        ps = str(getattr(cand, "predicted_score", "") or pred_score_map.get(str(getattr(cand, "match_id", "")), ""))
+        m = re.search(r"(\d+)\s*[-:]\s*(\d+)", ps)
+        if not m:
+            return "—"
+        ph, pa = int(m.group(1)), int(m.group(2))
+        if ph - pa < 2:
+            return "—"
+
+        pick_u = str(getattr(cand, "pick", "") or "").upper()
+        if pick_u not in ("1", "HOME"):
+            return f"H+{ph - pa}"
+
+        o1 = getattr(cand, "odds_1", None) or getattr(cand, "implied_odds", None)
+        if o1 is None:
+            return f"H+{ph - pa}"
+        o_val = float(o1)
+        if 1.01 < o_val < 1.35:
+            return "🟢 ANCHOR (O1.5 / 1)"
+        if 1.60 <= o_val < 2.50:
+            return "🔴 TRAP (Skip 1)"
+        return f"H+{ph - pa}"
+
+    if rb_hide_traps:
+        cands = [c for c in cands if "TRAP" not in _margin_signal_badge(c)]
+
     if cands:
         st.dataframe(
             pd.DataFrame(
@@ -2307,6 +2351,7 @@ with tab_rollover:
                         "Odds": c.implied_odds if c.implied_odds is not None else "—",
                         "Edge": f"{c.market_edge * 100:+.1f}%" if c.market_edge is not None else "n/a",
                         "Lg Brier": c.league_brier if c.league_brier is not None else "—",
+                        "Margin Signal": _margin_signal_badge(c),
                     }
                     for c in cands
                 ]
@@ -2314,7 +2359,7 @@ with tab_rollover:
             use_container_width=True,
             hide_index=True,
         )
-
+    
         proven_cands = [c for c in cands if c.league_brier is not None]
         best_legs, best_odds = select_best_rollover_slip(
             proven_cands,
