@@ -4,6 +4,7 @@ import pandas as pd
 import streamlit as st
 import re
 
+from data.forebet_client import parse_forebet_h2h
 from data.storage import load_tactical_checks
 from engine.quant_model import build_analyst_brief
 from data.forebet_client import parse_forebet_rich_html
@@ -2465,6 +2466,14 @@ with tab_rollover:
                 a_name = getattr(rich, "away_team", None) or getattr(away_st, "team", None) or ""
                 clean_name = f_obj.name.split(" Prediction")[0].split(" - ")[0].strip()
                 label = f"{h_name} vs {a_name}".strip() if (h_name or a_name) else clean_name
+
+                h_lbl_h2h, a_lbl_h2h = (
+                    [p.strip() for p in label.split(" vs ", 1)]
+                    if " vs " in label
+                    else (h_name, a_name)
+                )
+                h2h = parse_forebet_h2h(html_text, home_name=h_lbl_h2h, away_name=a_lbl_h2h)
+
                 batch_items.append(
                     {
                         "label": label,
@@ -2587,6 +2596,12 @@ with tab_rollover:
                     else:
                         conf_badge = f"🔴 Small Sample ({h_gm} H / {a_gm} A games — heavily shrunk)"
                     st.caption(f"**Sample Size:** {conf_badge}")
+
+                    h2h_info = it.get("h2h") or {}
+                    if h2h_info.get("games", 0) > 0:
+                        st.caption(f"**Recent H2H:** {h2h_info['summary']}")
+                        for hw in h2h_info.get("warnings") or []:
+                            st.warning(f"⚔️ {hw}")
 
                     m1, m2 = st.columns(2)
                     m1.metric(
