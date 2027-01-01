@@ -1126,4 +1126,86 @@ def load_forebet_ou_benchmarks(
                 (limit,),
             )
         return [dict(row) for row in cur.fetchall()]
+
+
+def _ensure_tactical_checks_table(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tactical_checks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            logged_at TEXT NOT NULL,
+            match_label TEXT NOT NULL,
+            filename TEXT,
+            home_profile TEXT,
+            away_profile TEXT,
+            script TEXT,
+            brief_action TEXT,
+            best_angle TEXT,
+            flags_json TEXT,
+            lambda_home REAL,
+            lambda_away REAL,
+            dc_p_home REAL,
+            dc_p_draw REAL,
+            dc_p_away REAL,
+            dc_p_over25 REAL,
+            dc_p_btts_yes REAL,
+            actual_score TEXT,
+            outcome_note TEXT,
+            UNIQUE(match_label, script, brief_action)
+        )
+        """
+    )
+
+
+def save_tactical_check(record: dict[str, Any]) -> bool:
+    """Inserts or updates a tactical check in data/footy_quant.db."""
+    import json
+
+    db_path = "data/footy_quant.db"
+    with sqlite3.connect(db_path) as conn:
+        _ensure_tactical_checks_table(conn)
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO tactical_checks (
+                logged_at, match_label, filename,
+                home_profile, away_profile, script,
+                brief_action, best_angle, flags_json,
+                lambda_home, lambda_away,
+                dc_p_home, dc_p_draw, dc_p_away,
+                dc_p_over25, dc_p_btts_yes
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                datetime.now(timezone.utc).isoformat(),
+                record.get("match_label", ""),
+                record.get("filename", ""),
+                record.get("home_profile", ""),
+                record.get("away_profile", ""),
+                record.get("script", ""),
+                record.get("brief_action", ""),
+                record.get("best_angle", ""),
+                json.dumps(record.get("flags") or []),
+                record.get("lambda_home"),
+                record.get("lambda_away"),
+                record.get("dc_p_home"),
+                record.get("dc_p_draw"),
+                record.get("dc_p_away"),
+                record.get("dc_p_over25"),
+                record.get("dc_p_btts_yes"),
+            ),
+        )
+    return True
+
+
+def load_tactical_checks(limit: int = 200) -> list[dict[str, Any]]:
+    """Loads recently logged tactical checks for review/backtesting."""
+    db_path = "data/footy_quant.db"
+    with sqlite3.connect(db_path) as conn:
+        _ensure_tactical_checks_table(conn)
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT * FROM tactical_checks ORDER BY id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    return [dict(r) for r in rows]
         

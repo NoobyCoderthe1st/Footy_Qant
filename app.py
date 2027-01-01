@@ -3,6 +3,7 @@ import os
 import pandas as pd
 import streamlit as st
 
+from data.storage import load_tactical_checks
 from engine.quant_model import build_analyst_brief
 from data.forebet_client import parse_forebet_rich_html
 from engine.quant_model import evaluate_rich_forebet_signals
@@ -2401,7 +2402,6 @@ with tab_rollover:
         st.info(f"No cached Forebet benchmarks found for {rb_date}. Backfill or upload a match HTML below.")
 
     st.divider()
-    st.divider()
     st.subheader("Tactical Check (Cloudflare-Safe Batch HTML Upload)")
     uploaded_htmls = st.file_uploader(
         "Drop one or more saved Forebet match .html files",
@@ -2447,8 +2447,8 @@ with tab_rollover:
 
                 h_name = getattr(rich, "home_team", None) or getattr(home_st, "team", None) or ""
                 a_name = getattr(rich, "away_team", None) or getattr(away_st, "team", None) or ""
-                label = f"{h_name} vs {a_name}".strip() if (h_name or a_name) else f_obj.name
-
+                clean_name = f_obj.name.split(" Prediction")[0].split(" - ")[0].strip()
+                label = f"{h_name} vs {a_name}".strip() if (h_name or a_name) else clean_name
                 batch_items.append(
                     {
                         "label": label,
@@ -2625,3 +2625,27 @@ with tab_rollover:
                             f"**{sc}** ({pct}%)" for sc, pct in dc["top_scorelines"]
                         )
                         st.caption(f"Top 5 Exact Scorelines: {sc_line}")
+
+
+    logged_tcs = load_tactical_checks(limit=100)
+    if logged_tcs:
+        with st.expander(f"Logged Tactical Checks ({len(logged_tcs)} saved in SQLite)"):
+            st.dataframe(
+                pd.DataFrame(logged_tcs)[
+                    [
+                        "logged_at",
+                        "match_label",
+                        "brief_action",
+                        "script",
+                        "home_profile",
+                        "away_profile",
+                        "best_angle",
+                        "lambda_home",
+                        "lambda_away",
+                        "dc_p_over25",
+                        "dc_p_btts_yes",
+                    ]
+                ],
+                use_container_width=True,
+                hide_index=True,
+            )
