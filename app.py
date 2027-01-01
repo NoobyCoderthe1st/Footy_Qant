@@ -2487,6 +2487,7 @@ with tab_rollover:
                         "sig": sig,
                         "brief": brief,
                         "dc": dc,
+                        "h2h": h2h,
                         "sort_key": (
                             action_rank.get(str(brief.get("action", "PASS")).upper(), 2),
                             -int(len(sig.get("flags") or [])),
@@ -2577,7 +2578,7 @@ with tab_rollover:
                     h_gm = int(getattr(home_st, "games", 0) or 0)
                     a_gm = int(getattr(away_st, "games", 0) or 0)
                     if h_gm == 0 and a_gm == 0:
-                        for row in sig.get("comparison") or []:
+                        for row in verdict.get("comparison") or []:
                             if "sample" in str(row.get("Metric", "")).lower():
                                 vals = [str(v) for k, v in row.items() if k != "Metric"]
                                 if len(vals) >= 2:
