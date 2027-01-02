@@ -221,11 +221,15 @@ def select_best_rollover_slip(
     min_odds: float = 1.90,
     max_odds: float = 2.60,
     max_legs: int = 3,
+    max_edge: float = 0.12,
 ) -> tuple[list[RolloverCandidate], float]:
     """Picks the highest-quality 1-to-max_legs combo closest to target_odds."""
     priced = [
         c for c in candidates
-        if c.implied_odds is not None and c.implied_odds > 1.05
+        if c.implied_odds is not None
+        and c.implied_odds > 1.05
+        and (c.market_edge is None or c.market_edge <= max_edge)
+        and not (str(c.pick).upper() == "2" and 1.80 <= c.implied_odds <= 2.30)
     ]
     if not priced:
         return [], 1.0
