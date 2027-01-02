@@ -2401,26 +2401,6 @@ with tab_rollover:
                 f"{len(bookable_cands)} matches ticked; Football.com caps booking codes at 50 legs (booking first 50)."
             )
 
-        # Calculate combined Forebet odds for currently checked rows
-        priced_selected = [c for c in all_table_legs if c.implied_odds is not None and c.implied_odds > 1.0]
-        unpriced_selected = len(all_table_legs) - len(priced_selected)
-        comb_odds = 1.0
-        for c in priced_selected:
-            comb_odds *= float(c.implied_odds or 1.0)
-
-        if priced_selected:
-            unpriced_note = (
-                f" ({unpriced_selected} unpriced row{'s' if unpriced_selected != 1 else ''} excluded from product)"
-                if unpriced_selected
-                else ""
-            )
-            st.info(
-                f"Checked Slip Preview: **{len(all_table_legs)} selected** "
-                f"→ Combined Forebet Odds: **{comb_odds:,.2f}x**{unpriced_note}"
-            )
-        elif all_table_legs:
-            st.caption(f"{len(all_table_legs)} selected (none have Forebet odds listed).")
-
         # Calculate combined Forebet odds & model probability for currently checked rows
         priced_selected = [
             c for c in all_table_legs
