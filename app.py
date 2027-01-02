@@ -2270,6 +2270,7 @@ with tab_rollover:
                 n_1x2 = save_forebet_rows(fetch_forebet_all(rb_date), rb_date)
                 n_ou = save_forebet_ou_rows(fetch_forebet_ou(rb_date), rb_date)
                 clear_forebet_stats_cache()
+                st.cache_data.clear()
                 st.success(f"Saved {n_1x2} 1X2 rows and {n_ou} O/U 2.5 rows for {rb_date}.")
                 st.rerun()
             except Exception as exc:
