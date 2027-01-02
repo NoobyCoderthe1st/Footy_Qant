@@ -78,6 +78,10 @@ from engine.post_mortem import (
 from data.forebet_client import parse_forebet_match_html
 from engine.quant_model import classify_low_block_profile, evaluate_tactical_matchup
 
+@st.cache_data(ttl=300, max_entries=500, show_spinner=False)
+def _cached_fetch_match_quotes(home: str, away: str) -> list[Any]:
+    """Caches live Football.com quotes for 5 minutes to avoid re-fetching on repeat clicks."""
+    return fetch_match_quotes(home, away)
 
 @st.cache_data(ttl=900, show_spinner=False)
 def _load_daily_fixture_labels(date_str: str) -> list[str]:
@@ -2351,40 +2355,127 @@ with tab_rollover:
         cands = [c for c in cands if "TRAP" not in _margin_signal_badge(c)]
 
     if cands:
-        st.dataframe(
-            pd.DataFrame(
-                [
-                    {
-                        "League": c.league_tag,
-                        "Match": f"{c.home} vs {c.away}",
-                        "Kickoff": c.kickoff_raw,
-                        "Pick": c.pick,
-                        "Prob": f"{c.model_prob * 100:.1f}%",
-                        "Odds": c.implied_odds if c.implied_odds is not None else "—",
-                        "Edge": f"{c.market_edge * 100:+.1f}%" if c.market_edge is not None else "n/a",
-                        "Lg Brier": c.league_brier if c.league_brier is not None else "—",
-                        "Margin Signal": _margin_signal_badge(c),
-                    }
-                    for c in cands
-                ]
-            ),
-            use_container_width=True,
-            hide_index=True,
+        # Optional: default unpriced rows to unchecked
+        rb_skip_unpriced = st.checkbox(
+            "Uncheck rows with missing Forebet odds by default",
+            value=True,
+            key="rb_skip_unpriced",
         )
 
-        # Book every game currently shown in the Rollover Builder slate table
-        all_table_legs = cands[:50]  # Football.com 50-selection cap
-        if len(cands) > 50:
+        df_slate = pd.DataFrame(
+            [
+                {
+                    "Book": (c.implied_odds is not None) if rb_skip_unpriced else True,
+                    "League": c.league_tag,
+                    "Match": f"{c.home} vs {c.away}",
+                    "Kickoff": c.kickoff_raw,
+                    "Pick": c.pick,
+                    "Prob": f"{c.model_prob * 100:.1f}%",
+                    "Odds": c.implied_odds if c.implied_odds is not None else "—",
+                    "Edge": f"{c.market_edge * 100:+.1f}%" if c.market_edge is not None else "n/a",
+                    "Lg Brier": c.league_brier if c.league_brier is not None else "—",
+                    "Margin Signal": _margin_signal_badge(c),
+                }
+                for c in cands
+            ]
+        )
+
+        edited_df = st.data_editor(
+            df_slate,
+            column_config={
+                "Book": st.column_config.CheckboxColumn("Book", default=True),
+            },
+            disabled=[col for col in df_slate.columns if col != "Book"],
+            use_container_width=True,
+            hide_index=True,
+            key=f"rb_slate_editor_{rb_date}_{rb_market}_{rb_skip_unpriced}",
+        )
+
+        # Keep only the candidates whose checkbox is ticked (capped at 50 for Football.com)
+        selected_indices = edited_df.index[edited_df["Book"] == True].tolist()
+        bookable_cands = [cands[i] for i in selected_indices]
+        all_table_legs = bookable_cands[:50]
+
+        if len(bookable_cands) > 50:
             st.caption(
-                f"Showing {len(cands)} matches; Football.com caps booking codes at 50 legs (booking top 50)."
+                f"{len(bookable_cands)} matches ticked; Football.com caps booking codes at 50 legs (booking first 50)."
+            )
+
+        # Calculate combined Forebet odds for currently checked rows
+        priced_selected = [c for c in all_table_legs if c.implied_odds is not None and c.implied_odds > 1.0]
+        unpriced_selected = len(all_table_legs) - len(priced_selected)
+        comb_odds = 1.0
+        for c in priced_selected:
+            comb_odds *= float(c.implied_odds or 1.0)
+
+        if priced_selected:
+            unpriced_note = (
+                f" ({unpriced_selected} unpriced row{'s' if unpriced_selected != 1 else ''} excluded from product)"
+                if unpriced_selected
+                else ""
+            )
+            st.info(
+                f"Checked Slip Preview: **{len(all_table_legs)} selected** "
+                f"→ Combined Forebet Odds: **{comb_odds:,.2f}x**{unpriced_note}"
+            )
+        elif all_table_legs:
+            st.caption(f"{len(all_table_legs)} selected (none have Forebet odds listed).")
+
+        # Calculate combined Forebet odds & model probability for currently checked rows
+        priced_selected = [
+            c for c in all_table_legs
+            if c.implied_odds is not None and c.implied_odds > 1.0
+        ]
+        unpriced_selected = len(all_table_legs) - len(priced_selected)
+
+        comb_odds = 1.0
+        for c in priced_selected:
+            comb_odds *= float(c.implied_odds or 1.0)
+
+        comb_prob = 1.0
+        for c in all_table_legs:
+            comb_prob *= float(c.model_prob)
+
+        if priced_selected:
+            unpriced_note = (
+                f" ({unpriced_selected} unpriced row{'s' if unpriced_selected != 1 else ''} excluded from odds)"
+                if unpriced_selected
+                else ""
+            )
+            # Only compare EV directly when all checked rows are priced
+            ev_part = (
+                f" | Est. EV: **{(comb_prob * comb_odds - 1.0):+.1%}**"
+                if unpriced_selected == 0
+                else ""
+            )
+            st.info(
+                f"Checked Slip Preview: **{len(all_table_legs)} selected** → "
+                f"Combined Odds: **{comb_odds:,.2f}x** | "
+                f"Model Hit Prob: **{comb_prob * 100:.2f}%**{ev_part}{unpriced_note}"
+            )
+        elif all_table_legs:
+            st.info(
+                f"Checked Slip Preview: **{len(all_table_legs)} selected** → "
+                f"Model Hit Prob: **{comb_prob * 100:.2f}%** (no Forebet odds listed)"
             )
 
         all_slate_sig = tuple((c.match_id, c.pick) for c in all_table_legs)
-        if st.button(
-            f"Book All {len(all_table_legs)} Table Games on Football.com",
-            key="rb_book_all_btn",
-        ):
-            with st.spinner(f"Resolving live Football.com quotes for {len(all_table_legs)} games..."):
+        b_col1, b_col2 = st.columns([2, 1])
+        with b_col2:
+            if st.button("Refresh Live Odds Cache", key="rb_clear_quotes_cache"):
+                _cached_fetch_match_quotes.clear()
+                st.toast("Live odds cache cleared.")
+        with b_col1:
+            book_all_clicked = st.button(
+                f"Book {len(all_table_legs)} Selected Game{'s' if len(all_table_legs) != 1 else ''} on Football.com",
+                disabled=not all_table_legs,
+                key="rb_book_all_btn",
+            )
+        if book_all_clicked:
+            with st.spinner(
+                f"Resolving live Football.com quotes for {len(all_table_legs)} selected games..."
+            ):
+                # ... keep your existing loop and booking code unchanged ...
                 all_payloads = []
                 all_missing = []
                 pick_aliases = {
@@ -2396,7 +2487,7 @@ with tab_rollover:
                 }
                 for leg in all_table_legs:
                     try:
-                        quotes = fetch_match_quotes(leg.home, leg.away)
+                        quotes = _cached_fetch_match_quotes(leg.home, leg.away)                        
                         target_mkt, valid_outcomes = pick_aliases.get(
                             leg.pick.upper(), ("1X2", {leg.pick.upper()})
                         )
@@ -2490,7 +2581,7 @@ with tab_rollover:
                     }
                     for leg in best_legs:
                         try:
-                            quotes = fetch_match_quotes(leg.home, leg.away)
+                            quotes = _cached_fetch_match_quotes(leg.home, leg.away)
                             target_mkt, valid_outcomes = pick_aliases.get(
                                 leg.pick.upper(), ("1X2", {leg.pick.upper()})
                             )
