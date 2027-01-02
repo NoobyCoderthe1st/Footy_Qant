@@ -2371,6 +2371,74 @@ with tab_rollover:
             use_container_width=True,
             hide_index=True,
         )
+
+        # Book every game currently shown in the Rollover Builder slate table
+        all_table_legs = cands[:50]  # Football.com 50-selection cap
+        if len(cands) > 50:
+            st.caption(
+                f"Showing {len(cands)} matches; Football.com caps booking codes at 50 legs (booking top 50)."
+            )
+
+        all_slate_sig = tuple((c.match_id, c.pick) for c in all_table_legs)
+        if st.button(
+            f"Book All {len(all_table_legs)} Table Games on Football.com",
+            key="rb_book_all_btn",
+        ):
+            with st.spinner(f"Resolving live Football.com quotes for {len(all_table_legs)} games..."):
+                all_payloads = []
+                all_missing = []
+                pick_aliases = {
+                    "1": ("1X2", {"1", "HOME"}),
+                    "X": ("1X2", {"X", "DRAW"}),
+                    "2": ("1X2", {"2", "AWAY"}),
+                    "OVER 2.5": ("OVER/UNDER", {"OVER 2.5", "OVER", "O 2.5"}),
+                    "UNDER 2.5": ("OVER/UNDER", {"UNDER 2.5", "UNDER", "U 2.5"}),
+                }
+                for leg in all_table_legs:
+                    try:
+                        quotes = fetch_match_quotes(leg.home, leg.away)
+                        target_mkt, valid_outcomes = pick_aliases.get(
+                            leg.pick.upper(), ("1X2", {leg.pick.upper()})
+                        )
+                        match_q = next(
+                            (
+                                q
+                                for q in quotes
+                                if target_mkt in str(getattr(q, "market", "")).upper()
+                                and str(getattr(q, "outcome", "")).upper() in valid_outcomes
+                                and getattr(q, "order_payload", None)
+                            ),
+                            None,
+                        )
+                        if match_q:
+                            all_payloads.append(match_q.order_payload)
+                        else:
+                            all_missing.append(f"{leg.home} vs {leg.away} ({leg.pick})")
+                    except Exception as exc:
+                        all_missing.append(f"{leg.home} vs {leg.away} ({exc})")
+
+                if all_missing:
+                    st.warning(
+                        f"Unmatched / unlisted on Football.com ({len(all_missing)}): "
+                        + " | ".join(all_missing)
+                    )
+
+                if all_payloads:
+                    try:
+                        code = create_booking_code(all_payloads)
+                        st.session_state["rb_all_booking_code"] = (
+                            all_slate_sig,
+                            code,
+                            len(all_payloads),
+                        )
+                    except Exception as exc:
+                        st.error(f"Booking failed: {exc}")
+
+        saved_all_rb = st.session_state.get("rb_all_booking_code")
+        if isinstance(saved_all_rb, tuple) and saved_all_rb[0] == all_slate_sig:
+            st.success(
+                f"All-Slate Booking Code ({saved_all_rb[2]} legs booked): **{saved_all_rb[1]}**"
+            )
     
         proven_cands = [c for c in cands if c.league_brier is not None]
         best_legs, best_odds = select_best_rollover_slip(
